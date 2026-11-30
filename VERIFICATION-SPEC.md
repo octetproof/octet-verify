@@ -226,6 +226,26 @@ authoritative one for such points. The step from the unit vector onward is exact
 A verifier older than tag 8 sees a `cell_set` proof as having no region. Its
 semantic binding then fails, so the proof is rejected, never wrongly accepted.
 
+**Cell-set answers** (`query_region` type 8). The device answers a cell-set query
+with `location_verdict`, computed on its exact position and accuracy by the
+cell-set verdict rule (`test-vectors/s2-region/`, section `cellset_verdict`). The
+position is never committed, so a verifier cannot recompute the answer. It
+checks what it can:
+
+- **Shape** (`query-region`): a present type-8 query has a 32-byte id and a signed
+  verdict, or FAILs.
+- **The right set** (`query-region-match`, `--expect-query-region cellset:…`): the
+  relying party's canonical set has the bound digest. The set is never
+  normalised.
+- **Consistency** (`cellset-consistency`, after a cellset match): one-sided. The
+  position lies in the claim, so a claim wholly outside the set FAILs a signed
+  INSIDE, and a claim wholly inside it FAILs a signed OUTSIDE; INDETERMINATE never
+  does. A disc or ellipse claim is compared as its circumscribed disc (radius
+  `semi_major_m` on a sphere of 6,371,000 m), a decision within the edge margin
+  counting as undecided; a cell-set claim is compared exactly. A claim with no
+  geometry (country, subdivision, earth, city) is NOT-CHECKED.
+- **Tier** (`verdict-tier`): labelled as a disc answer is.
+
 Golden vectors from the reference Go library are in `test-vectors/s2-region/`.
 
 ### 2.1b S2 voxel sets (region tag 9)
@@ -706,9 +726,12 @@ The trust anchor is the embedded kid registry, updated only via verifier
 releases — never by anything the backend says. Auth is a scoped
 `proof_upload_token` minted from the activation bearer (`--token`); it is
 re-minted reactively on a 401 and proactively before its 24h TTL. Plain `http://`
-is refused except for LAN-dev hosts (localhost, `127.*`, `10.*`, `192.168.*`),
-so a downgraded production URL fails loud rather than shipping a bearer token in
-the clear.
+is refused except for LAN-dev hosts: `localhost`, or a literal IPv4 address in
+127.0.0.0/8, 10.0.0.0/8 or 192.168.0.0/16 (a DNS name such as `10.evil.com` is
+refused, as is any URL with userinfo), so a downgraded production URL fails loud
+rather than shipping a bearer token in the clear. Redirects are not followed: a
+3xx is an error. The Play Integrity decode URL (`--integrity-decode-url`) follows
+the same rules.
 
 ---
 

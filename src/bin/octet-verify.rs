@@ -334,7 +334,17 @@ fn run(args: &Args) -> anyhow::Result<Report> {
     //: --expect-query-region — assert the proof's bound query region equals the
     // reference for the region the operator names, via the one canonical digest.
     if let Some(spec) = args.expect_query_region.as_deref() {
-        report.checks.push(query_region_match_check(spec, &report));
+        let check = query_region_match_check(spec, &report);
+        let matched = check.status == Status::Pass;
+        report.checks.push(check);
+        // A cell-set query the operator supplied: check the signed answer against
+        // the claim, one-sided (the position itself is not committed).
+        if matched {
+            use octet_verify::navigate::{proof_region::Region, ProofRegion};
+            if let Ok(ProofRegion { region: Some(Region::CellSet(set)) }) = parse_query_region_spec(spec) {
+                report.checks.push(verify_mod::cell_set_consistency_check(&proof, &report, &set.cell_ids));
+            }
+        }
     }
 
     // --expect-license: assert the proof commits (v4) to exactly this licence.
@@ -417,7 +427,7 @@ fn parse_query_region_spec(spec: &str) -> Result<octet_verify::navigate::ProofRe
         None if spec.eq_ignore_ascii_case("earth") => {
             Region::Earth(EarthRegion { max_altitude_meters: 10000.0 })
         }
-        None => return Err(format!("unknown spec {spec:?} (expected earth / country:… / subdivision:… / disc:… / ellipse:…)")),
+        None => return Err(format!("unknown spec {spec:?} (expected earth / country:… / subdivision:… / disc:… / ellipse:… / cellset:…)")),
         Some(("country", v)) => Region::Country(CountryRegion { iso_code: v.trim().to_uppercase() }),
         Some(("subdivision", v)) => Region::Subdivision(SubdivisionRegion { iso_code: v.trim().to_uppercase() }),
         Some(("disc", v)) => {
@@ -433,6 +443,27 @@ fn parse_query_region_spec(spec: &str) -> Result<octet_verify::navigate::ProofRe
                 center: Some(LatLon { latitude: f[0], longitude: f[1] }),
                 semi_major_m: f[2], semi_minor_m: f[3], heading_deg: f[4],
             })
+        }
+        Some(("cellset", v)) => {
+            let text = match v.strip_prefix('@') {
+                Some(path) => std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?,
+                None => v.to_string(),
+            };
+            let cell_ids = text
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|t| !t.is_empty())
+                .map(|t| {
+                    // An S2 token (trailing zeros stripped) or a 16-digit hex id.
+                    let t = t.trim().to_ascii_lowercase();
+                    if t.len() > 16 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!("{t:?} is not an S2 cell token or hex id"));
+                    }
+                    u64::from_str_radix(&format!("{t:0<16}"), 16).map_err(|e| e.to_string())
+                })
+                .collect::<Result<Vec<u64>, String>>()?;
+            // Never normalised: the digest of a different encoding is a different region.
+            octet_verify::s2::check_canonical(&cell_ids).map_err(|e| format!("cellset is not canonical: {e}"))?;
+            Region::CellSet(octet_verify::navigate::S2CellSet { cell_ids })
         }
         Some((kind, _)) => return Err(format!("unknown region kind {kind:?}")),
     };
@@ -2818,6 +2849,20 @@ mod tests {
         assert_eq!(d.region_id.len(), 32);
         let el = query_region_ref(&parse_query_region_spec("ellipse:48.2082,16.3738,1500.5,1500.5,0").unwrap()).unwrap();
         assert_eq!(d.region_id, el.region_id, "disc == ellipse(r,r,+0.0)");
+
+        // cellset → the type-8 digest; tokens and 16-digit hex ids are the same
+        // cells, inline or from a file; a non-canonical set is refused, not normalised.
+        let want = octet_verify::s2::cell_set_digest(&[0x4876_04c4_0000_0000, 0x4876_04cd_0000_0000]).to_vec();
+        let t = query_region_ref(&parse_query_region_spec("cellset:487604c4,487604cd").unwrap()).unwrap();
+        assert_eq!((t.region_type, &t.region_id), (8, &want));
+        let file = std::env::temp_dir().join(format!("octet-verify-cellset-{}.txt", std::process::id()));
+        std::fs::write(&file, "487604c400000000\n487604CD00000000\n").unwrap();
+        let f = query_region_ref(&parse_query_region_spec(&format!("cellset:@{}", file.display())).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(f.region_id, want);
+        assert!(parse_query_region_spec("cellset:487604cd,487604c4").unwrap_err().contains("not canonical"));
+        assert!(parse_query_region_spec("cellset:zz").is_err());
+        assert!(parse_query_region_spec("cellset:").is_err());
 
         // bad specs error, city is unbound.
         assert!(parse_query_region_spec("nonsense").is_err());

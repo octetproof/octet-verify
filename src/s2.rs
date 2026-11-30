@@ -151,12 +151,39 @@ fn face_ij_to_leaf(face: usize, i: i64, j: i64) -> u64 {
 /// 1e-15 of a cell edge in the neighbouring leaf; for those points this
 /// verifier's answer is the authoritative one. [`leaf_from_xyz`] is exact.
 pub fn leaf_from_lat_lng(lat: f64, lon: f64) -> Option<u64> {
+    let [x, y, z] = xyz_from_lat_lng(lat, lon)?;
+    leaf_from_xyz(x, y, z)
+}
+
+/// The unit vector for `(lat, lon)` degrees, as the reference computes it, with
+/// the pure-Rust `libm`. `None` for a non-finite point.
+pub fn xyz_from_lat_lng(lat: f64, lon: f64) -> Option<[f64; 3]> {
     if !lat.is_finite() || !lon.is_finite() {
         return None;
     }
     let (phi, theta) = (lat.to_radians(), lon.to_radians());
     let cos_phi = libm::cos(phi);
-    leaf_from_xyz(libm::cos(theta) * cos_phi, libm::sin(theta) * cos_phi, libm::sin(phi))
+    Some([libm::cos(theta) * cos_phi, libm::sin(theta) * cos_phi, libm::sin(phi)])
+}
+
+/// How the canonical cell set `a` sits in the canonical cell set `b`:
+/// `(inside, disjoint)`: every leaf of `a` is in `b`, or no leaf of `a` is.
+/// Exact, on leaf ranges.
+pub fn cell_set_relation(a: &[u64], b: &[u64]) -> (bool, bool) {
+    let (mut inside, mut disjoint) = (true, true);
+    for &c in a {
+        let (lo, hi) = (range_min(c), range_max(c));
+        let k = b.partition_point(|&s| range_max(s) < lo);
+        // Leaves of c covered by b: b is sorted and disjoint, so the cells
+        // overlapping c are consecutive from k. Range lengths + 2 count leaves twice.
+        let mut covered = 0u64;
+        for &s in b[k..].iter().take_while(|&&s| range_min(s) <= hi) {
+            covered += range_max(s).min(hi) - range_min(s).max(lo) + 2;
+        }
+        inside &= covered == hi - lo + 2;
+        disjoint &= covered == 0;
+    }
+    (inside, disjoint)
 }
 
 /// The leaf cell containing the direction `(x, y, z)` (not necessarily unit
@@ -447,15 +474,23 @@ pub fn cell_distance2(id: u64, p: [f64; 3]) -> f64 {
 /// or an unusable `p`.
 pub fn cell_set_verdict(ids: &[u64], p: [f64; 3], h_m: Option<f64>) -> Result<CellSetVerdictResult, String> {
     check_canonical(ids)?;
+    leaf_from_xyz(p[0], p[1], p[2]).ok_or("the point is zero or not finite")?;
+    match h_m {
+        Some(h) if h.is_finite() && h >= 0.0 => cap_verdict(ids, p, VERDICT_K * h / VERDICT_R_M),
+        _ => Ok(CellSetVerdictResult { verdict: CellSetVerdict::Indeterminate, min_margin_chord: None }),
+    }
+}
+
+/// The same descent for a cap of angular radius `theta` (radians) around `p`:
+/// INSIDE when the cap lies in the canonical set `ids`, OUTSIDE when it misses
+/// every cell, else INDETERMINATE; `θ ≥ π` or a non-finite `θ` is
+/// INDETERMINATE. A cell at exactly `θ` is not touched, so a decision within
+/// [`VERDICT_EDGE_MARGIN_CHORD`] (`min_margin_chord`) can go either way.
+pub fn cap_verdict(ids: &[u64], p: [f64; 3], theta: f64) -> Result<CellSetVerdictResult, String> {
+    check_canonical(ids)?;
     let leaf = leaf_from_xyz(p[0], p[1], p[2]).ok_or("the point is zero or not finite")?;
-    let indeterminate = Ok(CellSetVerdictResult { verdict: CellSetVerdict::Indeterminate, min_margin_chord: None });
-    let h = match h_m {
-        Some(h) if h.is_finite() && h >= 0.0 => h,
-        _ => return indeterminate,
-    };
-    let theta = VERDICT_K * h / VERDICT_R_M;
-    if theta >= std::f64::consts::PI {
-        return indeterminate;
+    if !(theta.is_finite() && (0.0..std::f64::consts::PI).contains(&theta)) {
+        return Ok(CellSetVerdictResult { verdict: CellSetVerdict::Indeterminate, min_margin_chord: None });
     }
     let l = 2.0 * libm::sin(0.5 * theta);
     let l2 = l * l;
@@ -760,6 +795,17 @@ pub fn voxel_set_contains(vs: &[S2Voxel], leaf: u64, h: f64) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_set_relation_is_exact() {
+        let a = parent(leaf_from_lat_lng(51.5074, -0.1278).unwrap(), 12);
+        let ch = children(a);
+        assert_eq!(cell_set_relation(&[a], &[a]), (true, false));
+        assert_eq!(cell_set_relation(&[a], &ch[..3]), (false, false));
+        assert_eq!(cell_set_relation(&[a], &ch), (true, false));
+        assert_eq!(cell_set_relation(&[ch[3]], &ch[..3]), (false, true));
+        assert_eq!(cell_set_relation(&[ch[1]], &[parent(a, 8)]), (true, false));
+    }
 
     #[test]
     fn faces_are_valid_and_level_zero() {

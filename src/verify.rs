@@ -1094,17 +1094,22 @@ impl Report {
             && raw != LocationProofVerdict::VerdictUnspecified)
             .then_some(raw);
 
-        let disc = proof.level() == ProofLevel::ContinuousArea
-            || self.query_region.as_ref().is_some_and(|q| q.region_type == 4); // 4 = ellipse (disc)
-        if let (true, Some(v)) = (disc, self.spoofing_verdict) {
+        // 4 = ellipse (disc), 8 = S2 cell set: both answered from the exact position.
+        let answer = match self.query_region.as_ref().map(|q| q.region_type) {
+            Some(8) => Some("cell-set answer"),
+            Some(4) => Some("disc answer"),
+            _ if proof.level() == ProofLevel::ContinuousArea => Some("disc answer"),
+            _ => None,
+        };
+        if let (Some(answer), Some(v)) = (answer, self.spoofing_verdict) {
             match v {
                 LocationProofVerdict::Verified => self.add("verdict-tier", Status::Pass,
-                    "disc answer signed VERIFIED"),
+                    format!("{answer} signed VERIFIED")),
                 LocationProofVerdict::Plausible => self.add("verdict-tier", Status::Pass,
-                    "disc answer signed PLAUSIBLE, not VERIFIED (use --require-verdict verified \
-                     to refuse it)"),
+                    format!("{answer} signed PLAUSIBLE, not VERIFIED (use --require-verdict verified \
+                     to refuse it)")),
                 other => self.add("verdict-tier", Status::Warn, format!(
-                    "disc answer signed {}: the device did not vouch for it", spoofing_verdict_name(other))),
+                    "{answer} signed {}: the device did not vouch for it", spoofing_verdict_name(other))),
             }
         }
 
@@ -1438,6 +1443,62 @@ pub fn query_region_ref(region: &crate::navigate::ProofRegion) -> Option<QueryRe
         VoxelSet(s) => (9, crate::s2::voxel_set_digest(&s.voxels).to_vec()),
     };
     Some(QueryRegion { region_type, region_id })
+}
+
+/// One-sided consistency of a cell-set answer with the proof's claim, given the
+/// relying party's own copy of the queried set `set` (`cellset-consistency`).
+///
+/// The device's position is never committed, so its INSIDE / OUTSIDE cannot be
+/// recomputed. But the position lies in the claimed region, so a claim wholly
+/// outside the set contradicts a signed INSIDE, and a claim wholly inside it
+/// contradicts a signed OUTSIDE: FAIL. Anything else, and INDETERMINATE always,
+/// PASSes. The claim is compared as a disc (an ellipse's circumscribed disc,
+/// radius `semi_major_m`, on the sphere of [`crate::s2::VERDICT_R_M`]) or exactly
+/// as a cell set; a decision within the edge margin counts as undecided.
+///
+/// NOT-CHECKED when `set` is not canonical or is not the proof's bound query
+/// (compare with [`query_region_ref`] first), when there is no signed verdict,
+/// or when the claim has no geometry (country, subdivision, earth, city).
+pub fn cell_set_consistency_check(proof: &LocationProof, report: &Report, set: &[u64]) -> Check {
+    use crate::navigate::proof_region::Region;
+    use crate::s2::{cap_verdict, cell_set_relation, check_canonical, xyz_from_lat_lng, CellSetVerdict, VERDICT_EDGE_MARGIN_CHORD, VERDICT_R_M};
+    const NAME: &str = "cellset-consistency";
+    let chk = |status, detail: String| Check { name: NAME, status, detail };
+    if let Err(e) = check_canonical(set) {
+        return chk(Status::NotChecked, format!("the expected cell set is not canonical: {e}"));
+    }
+    let bound = report.query_region().is_some_and(|q| {
+        q.region_type == 8 && q.region_id == crate::s2::cell_set_digest(set)
+    });
+    if !bound {
+        return chk(Status::NotChecked, "the expected cell set is not the proof's bound query region".into());
+    }
+    let Some(verdict) = report.location_verdict() else {
+        return chk(Status::NotChecked, "no signed location_verdict".into());
+    };
+    // (claim inside the set, claim outside the set), each only when certain.
+    let relation = match proof.claimed_region.as_ref().and_then(|r| r.region.as_ref()) {
+        Some(Region::Ellipse(e)) => match e.center.as_ref().and_then(|c| xyz_from_lat_lng(c.latitude, c.longitude)) {
+            Some(p) if e.semi_major_m.is_finite() && e.semi_major_m >= 0.0 => {
+                match cap_verdict(set, p, e.semi_major_m / VERDICT_R_M) {
+                    Ok(r) if r.min_margin_chord.is_some_and(|m| m <= VERDICT_EDGE_MARGIN_CHORD) => (false, false),
+                    Ok(r) => (r.verdict == CellSetVerdict::Inside, r.verdict == CellSetVerdict::Outside),
+                    Err(_) => (false, false),
+                }
+            }
+            _ => return chk(Status::NotChecked, "the claimed ellipse has no usable centre or radius".into()),
+        },
+        Some(Region::CellSet(c)) if check_canonical(&c.cell_ids).is_ok() => cell_set_relation(&c.cell_ids, set),
+        _ => return chk(Status::NotChecked,
+            "the claim has no geometry to compare with the set (country, subdivision, earth or city)".into()),
+    };
+    match (verdict, relation) {
+        (SignedLocationVerdict::Inside, (_, true)) => chk(Status::Fail,
+            "signed INSIDE, but the claimed region lies wholly outside the queried cell set".into()),
+        (SignedLocationVerdict::Outside, (true, _)) => chk(Status::Fail,
+            "signed OUTSIDE, but the claimed region lies wholly inside the queried cell set".into()),
+        _ => chk(Status::Pass, "the signed verdict is consistent with the claimed region".into()),
+    }
 }
 
 /// Does a bound `query_region`'s `region_id` have the shape its `region_type`
@@ -3040,6 +3101,73 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// A cell-set answer (query type 8): the verdict-tier label, and the one-sided
+    /// `cellset-consistency` check against the relying party's set.
+    #[test]
+    fn cell_set_answer_tier_and_consistency() {
+        use crate::navigate::{proof_region::Region, CountryRegion, EllipseRegion, LatLon, ProofRegion, RegionRef, S2CellSet};
+        let london = crate::s2::leaf_from_lat_lng(51.5074, -0.1278).unwrap();
+        let tokyo = crate::s2::leaf_from_lat_lng(35.6762, 139.6503).unwrap();
+        let set = vec![crate::s2::parent(london, 12)];
+        let disc = |lat: f64, lon: f64, r: f64| Region::Ellipse(EllipseRegion {
+            center: Some(LatLon { latitude: lat, longitude: lon }), semi_major_m: r, semi_minor_m: r, heading_deg: 0.0,
+        });
+        let cells = |ids: Vec<u64>| Region::CellSet(S2CellSet { cell_ids: ids });
+        let proof = |claim: Region, verdict: i32, q: &[u64]| {
+            let mut p = LocationProof {
+                spoofing_verdict: 2,
+                level: 2,
+                position_commitment: vec![0xC0; 16],
+                claimed_region: Some(ProofRegion { region: Some(claim) }),
+                location_verdict: verdict,
+                query_region: Some(RegionRef { region_type: 8, region_id: crate::s2::cell_set_digest(q).to_vec() }),
+                ..Default::default()
+            };
+            let h = sha256(&semantic_preimage_v3(&p)).to_vec();
+            push_semantic_stage(&mut p, h);
+            p
+        };
+        let consistency = |claim: Region, verdict: i32| {
+            let p = proof(claim, verdict, &set);
+            let r = verdict_report(&p, None);
+            assert_eq!(has(&r, "semantic-binding"), Some(Status::Pass));
+            cell_set_consistency_check(&p, &r, &set)
+        };
+        let (inside, outside, indeterminate) = (1, 2, 3);
+
+        // The tier label covers a cell-set answer, as a disc answer.
+        let p = proof(Region::Country(CountryRegion { iso_code: "GB".into() }), inside, &set);
+        let r = verdict_report(&p, None);
+        assert!(r.checks.iter().any(|c| c.name == "verdict-tier" && c.status == Status::Pass
+            && c.detail == "cell-set answer signed PLAUSIBLE, not VERIFIED (use --require-verdict verified to refuse it)"),
+            "{:?}", r.checks.iter().map(|c| &c.detail).collect::<Vec<_>>());
+
+        // A 10 m disc around a point in the set: wholly inside it.
+        assert_eq!(consistency(disc(51.5074, -0.1278, 10.0), inside).status, Status::Pass);
+        assert_eq!(consistency(disc(51.5074, -0.1278, 10.0), indeterminate).status, Status::Pass);
+        let c = consistency(disc(51.5074, -0.1278, 10.0), outside);
+        assert_eq!(c.status, Status::Fail, "{}", c.detail);
+        assert!(c.detail.contains("wholly inside"), "{}", c.detail);
+        // A disc in Tokyo: wholly outside.
+        let c = consistency(disc(35.6762, 139.6503, 1000.0), inside);
+        assert_eq!(c.status, Status::Fail, "{}", c.detail);
+        assert!(c.detail.contains("wholly outside"), "{}", c.detail);
+        assert_eq!(consistency(disc(35.6762, 139.6503, 1000.0), outside).status, Status::Pass);
+        // A 100 km disc straddles the set: nothing contradicts.
+        for v in [inside, outside, indeterminate] {
+            assert_eq!(consistency(disc(51.5074, -0.1278, 100_000.0), v).status, Status::Pass);
+        }
+        // Cell-set claims, exactly.
+        assert_eq!(consistency(cells(vec![crate::s2::parent(london, 16)]), outside).status, Status::Fail);
+        assert_eq!(consistency(cells(vec![crate::s2::parent(tokyo, 16)]), inside).status, Status::Fail);
+        assert_eq!(consistency(cells(vec![crate::s2::parent(london, 10)]), outside).status, Status::Pass);
+        // No geometry, or not the bound set: not checked.
+        assert_eq!(consistency(Region::Country(CountryRegion { iso_code: "GB".into() }), outside).status, Status::NotChecked);
+        let p = proof(disc(51.5074, -0.1278, 10.0), outside, &set);
+        let r = verdict_report(&p, None);
+        assert_eq!(cell_set_consistency_check(&p, &r, &[crate::s2::parent(tokyo, 12)]).status, Status::NotChecked);
     }
 
     /// Push a `semanticFields` stage carrying `hash`, as the signer would.

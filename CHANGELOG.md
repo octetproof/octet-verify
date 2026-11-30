@@ -4,6 +4,36 @@ All notable changes to `octet-verify` are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/).
 
+## [1.12.0] - 2026-11-30
+
+Cell-set answers for proofs whose bound query is an S2 cell set, and a security
+fix for the opt-in Play Integrity decode URL.
+
+### Added
+- **Cell-set answers.** For a proof whose bound query is an S2 cell set (type 8):
+  - `--expect-query-region cellset:<tokens>` or `cellset:@<file>` names the set
+    (S2 tokens or 16-digit hex ids; it must be canonical and is never
+    normalised), so `query-region-match` checks the bound digest.
+  - After a match, `cellset-consistency` checks the signed answer against the
+    claim, one-sided: a claim wholly outside the set FAILs a signed INSIDE, a
+    claim wholly inside it FAILs a signed OUTSIDE, INDETERMINATE never does. A
+    claim with no geometry is NOT-CHECKED. Library:
+    `verify::cell_set_consistency_check`, `s2::cap_verdict`,
+    `s2::cell_set_relation`, `s2::xyz_from_lat_lng`.
+  - `verdict-tier` labels a cell-set answer as it does a disc answer.
+
+### Security
+- **Play Integrity decode URL hardened** (`--integrity-decode-url`, the opt-in
+  `playintegrity` feature). It had its own copy of the plaintext-URL check that
+  matched LAN hosts by text prefix, so `http://10.evil.com` was allowed over
+  plain HTTP, and its HTTP client followed redirects, so an `https://` URL that
+  redirected to `http://` (or elsewhere) took the service token with it. It now
+  uses the same check as backend fetch (a literal LAN IPv4 address, never a
+  prefix), shared in one place, and refuses redirects: a 3xx leaves the
+  `play-integrity` check NOT-CHECKED. Both paths also refuse a URL with userinfo
+  (`http://10.0.0.5:80@evil.com`). Plain `http://` to `169.254.0.0/16`, which
+  only the decode URL allowed, is no longer accepted.
+
 ## [1.11.0] - 2026-11-25
 
 Semantic binding v4, which commits a proof to its licence; a claim-privacy check

@@ -95,9 +95,17 @@ OPTIONS:
                                location_verdict answers within(this region). Specs:
                                earth | country:AT | subdivision:US-NY |
                                disc:<lat>,<lon>,<radius_m> |
-                               ellipse:<lat>,<lon>,<semi_major_m>,<semi_minor_m>,<heading_deg>.
-                               FAILS if the proof binds no query (v2/v1, background,
-                               or a city query) or a different region.
+                               ellipse:<lat>,<lon>,<semi_major_m>,<semi_minor_m>,<heading_deg> |
+                               cellset:<token>,<token>,... | cellset:@<file>
+                               (S2 cell tokens or 16-digit hex ids, comma- or
+                               whitespace-separated; must be canonical, never
+                               normalised). FAILS if the proof binds no query
+                               (v2/v1, background, or a city query) or a different
+                               region. On a cellset match, `cellset-consistency`
+                               also checks the signed answer against the claim,
+                               one-sided: a claim wholly outside the set FAILS a
+                               signed INSIDE, a claim wholly inside it FAILS a
+                               signed OUTSIDE; INDETERMINATE never does.
     --expect-license <uuid>
                                Assert the proof commits to exactly this licence id
                                (semantic-binding v4), a canonical lowercase

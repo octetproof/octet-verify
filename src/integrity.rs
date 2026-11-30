@@ -156,6 +156,7 @@ struct DecodeRequest<'a> {
 
 /// The decode call's classified result, decoupled from status mapping so the
 /// §6 mapping is unit-testable without HTTP.
+#[derive(Debug)]
 enum DecodeOutcome {
     /// `200` — the decoded verdict JSON (carries `tokenPayloadExternal`).
     Ok(String),
@@ -328,7 +329,10 @@ fn decode(cfg: &IntegrityConfig, token: &str) -> DecodeOutcome {
         Ok(b) => b,
         Err(e) => return DecodeOutcome::Transport(format!("could not serialize decode request: {e}")),
     };
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
+    // `redirects(0)`, load-bearing: the URL check covers this request only, and
+    // ureq would otherwise follow up to 5 redirects, carrying the service token
+    // to a host (or plain http) the check never saw. A 3xx is reported instead.
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).redirects(0).build();
     let resp = agent
         .post(&url)
         .set("Authorization", &format!("Bearer {}", cfg.service_token))
@@ -347,6 +351,8 @@ fn classify(resp: Result<ureq::Response, ureq::Error>) -> DecodeOutcome {
             let body = read_capped(r.into_reader());
             if status == 200 {
                 DecodeOutcome::Ok(body)
+            } else if (300..400).contains(&status) {
+                DecodeOutcome::Unexpected(status, "redirect not followed".into())
             } else {
                 DecodeOutcome::Unexpected(status, snippet(&body))
             }
@@ -405,27 +411,10 @@ fn read_capped<R: Read>(r: R) -> String {
     buf
 }
 
-/// HTTPS required; plain HTTP only for localhost / RFC1918 LAN-dev hosts — so a
-/// typo'd or downgraded URL fails loud rather than shipping the service token in
-/// the clear. Mirrors the backend-fetch policy.
+/// The shared plaintext-URL policy ([`crate::url_policy::check_url_scheme`]),
+/// the same as backend fetch: HTTPS, or plain HTTP to a literal LAN-dev IP.
 fn check_url_scheme(base: &str) -> Result<(), String> {
-    if base.strip_prefix("https://").is_some() {
-        return Ok(());
-    }
-    let Some(rest) = base.strip_prefix("http://") else {
-        return Err(format!("decode url must start with https:// (or http:// for LAN dev): {base:?}"));
-    };
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    let lan = host == "localhost"
-        || host == "127.0.0.1"
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.");
-    if lan {
-        Ok(())
-    } else {
-        Err(format!("plain http:// is only allowed for LAN-dev hosts, not {host:?}"))
-    }
+    crate::url_policy::check_url_scheme(base, "decode")
 }
 
 #[cfg(test)]
@@ -797,5 +786,64 @@ mod tests {
         assert!(check_url_scheme("http://127.0.0.1").is_ok());
         assert!(check_url_scheme("http://api.octetproof.com").is_err()); // cleartext to a public host
         assert!(check_url_scheme("ftp://x").is_err());
+        // The decode URL gets the same parsed-IP check as backend fetch.
+        assert!(check_url_scheme("http://10.0.0.5").is_ok());
+        assert!(check_url_scheme("http://10.evil.com").is_err());
+        assert!(check_url_scheme("http://192.168.evil.com").is_err());
+        assert!(check_url_scheme("http://169.254.evil.com").is_err());
+    }
+
+    /// A one-shot local HTTP server: answers the first request with `response`
+    /// and returns what it received.
+    fn serve_once(response: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match conn.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            conn.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        (base, handle)
+    }
+
+    /// SECURITY regression: a redirect from the decode endpoint is not followed,
+    /// so the service token never reaches the redirect target, and the check is
+    /// NOT-CHECKED rather than passing.
+    #[test]
+    fn decode_does_not_follow_redirects() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let response: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                target.local_addr().unwrap()
+            )
+            .into_boxed_str(),
+        );
+        let (base, server) = serve_once(response);
+        let cfg = IntegrityConfig {
+            decode_url: &base,
+            service_token: "octet_svc_test",
+            package: PKG,
+            tied_max_age_ms: MAXAGE,
+            untied_max_age_ms: MAXAGE,
+        };
+        let outcome = decode(&cfg, "token");
+        let req = server.join().unwrap();
+        assert!(req.starts_with("POST /v1/integrity/decode "), "{req}");
+        assert!(matches!(outcome, DecodeOutcome::Unexpected(302, _)), "{outcome:?}");
+        assert!(target.accept().is_err(), "the redirect target must not be contacted");
+        let c = map_outcome(outcome, NONCE, PKG, NOW, MAXAGE);
+        assert_eq!(status_of(&c), Status::NotChecked);
     }
 }

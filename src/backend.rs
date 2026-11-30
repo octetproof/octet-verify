@@ -488,42 +488,9 @@ fn read_response(resp: Result<ureq::Response, ureq::Error>) -> Result<String> {
     }
 }
 
-/// Enforce the plaintext allowlist: HTTPS is always allowed; plain
-/// HTTP only for localhost / RFC1918 LAN-dev hosts. Everything else is
-/// rejected, so a typo'd or downgraded production URL fails loud rather than
-/// shipping bearer tokens in the clear.
+/// The shared plaintext-URL policy ([`crate::url_policy::check_url_scheme`]).
 fn check_url_scheme(base: &str) -> Result<()> {
-    if base.strip_prefix("https://").is_some() {
-        return Ok(());
-    }
-    let Some(rest) = base.strip_prefix("http://") else {
-        bail!("backend url must start with https:// (or http:// for LAN dev): {base:?}");
-    };
-
-    // Take the authority (up to the first '/') and strip an optional ":port".
-    // CRITICAL: the LAN-dev allowlist matches a *parsed* IPv4 address, never a
-    // string prefix. Prefix-matching the host (`starts_with("10.")`) would let an
-    // attacker-controlled DNS name like `10.evil.com` / `127.foo.com` through and
-    // ship the bearer token over plaintext. IPv6 literals are not parsed here, so
-    // `http://[..]` fails closed (rejected), which is the safe default.
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
-
-    let lan = host == "localhost"
-        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
-            let o = ip.octets();
-            ip.is_loopback()                       // 127.0.0.0/8
-                || o[0] == 10                      // 10.0.0.0/8
-                || (o[0] == 192 && o[1] == 168)    // 192.168.0.0/16
-        });
-    if lan {
-        return Ok(());
-    }
-    bail!(
-        "refusing plaintext http:// to non-LAN host {host:?}: use https://. Plain \
-         http is allowed only for LAN dev — localhost, or a literal IP in \
-         127.0.0.0/8, 10.0.0.0/8, or 192.168.0.0/16."
-    )
+    crate::url_policy::check_url_scheme(base, "backend").map_err(|e| anyhow!(e))
 }
 
 /// A `proof_id` safe to interpolate into `/v1/proofs/{id}` without encoding.
