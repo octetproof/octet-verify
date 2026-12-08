@@ -1,0 +1,21 @@
+{
+  "note": "TEST ONLY: a throwaway log, test keys, no partner data. Not the production log.",
+  "origin": "example.com/octet-tlog-TEST-ONLY",
+  "index": 2,
+  "size": 4,
+  "entry": {
+    "kind": "list",
+    "body": {
+      "env": "test",
+      "list": "revocations",
+      "seq": 0,
+      "sha256": "adcaafc3b1945999bed0c20e955520667bcee532bb3f161910158aa8aab796e6"
+    }
+  },
+  "entryText": "octet-tlog/v1\nlist\n{\"env\":\"test\",\"list\":\"revocations\",\"seq\":0,\"sha256\":\"adcaafc3b1945999bed0c20e955520667bcee532bb3f161910158aa8aab796e6\"}",
+  "hashRule": "sha256 = SHA-256 (lowercase hex) over the compact JWS only: the served body with leading and trailing ASCII whitespace (tab, LF, FF, CR, space) removed. The trimmed body must be base64url characters and exactly two dots; anything else is refused.",
+  "jwsFile": "revocations.TEST.jws",
+  "jwsFileHasTrailingNewline": true,
+  "witnessQuorum": 1,
+  "cosignedAt": 1796639541
+}

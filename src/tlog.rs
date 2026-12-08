@@ -374,14 +374,21 @@ pub fn verify_consistency(first: u64, second: u64, first_root: &[u8; 32], second
     snode == 0 && fr == *first_root && sr == *second_root
 }
 
-/// A decoded log entry.
+/// A decoded log entry. New kinds are added as the log gains them, so a match
+/// needs a wildcard arm.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Entry {
     /// A root manifest: its `seq` and `iat`, the root kid that signed it, and the
     /// SHA-256 (hex) of its compact JWS (trimmed).
     Manifest { seq: u64, iat: u64, kid: String, sha256: String },
     /// A browser release: tag, commit, and file name → SHA-256 hex.
     Release { tag: String, commit: String, files: BTreeMap<String, String> },
+    /// A signed list from the licence backend: which list (`edge-keys` or
+    /// `revocations`), its environment, the list's own `seq`, and the SHA-256
+    /// (hex) of its compact JWS, trimmed ([`list_sha256`]). Only the hash is
+    /// logged.
+    List { list: String, env: String, seq: u64, sha256: String },
 }
 
 impl Entry {
@@ -389,6 +396,7 @@ impl Entry {
         match self {
             Entry::Manifest { .. } => "manifest",
             Entry::Release { .. } => "release",
+            Entry::List { .. } => "list",
         }
     }
 }
@@ -457,15 +465,18 @@ fn is_release_tag(tag: &str) -> bool {
         && pre.is_none_or(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'))
 }
 
-/// Decode an entry. Only the canonical encoding of a `manifest` or `release`
-/// entry, with exactly its fields, is accepted.
+/// The lists a `list` entry can record.
+pub const LIST_NAMES: [&str; 2] = ["edge-keys", "revocations"];
+
+/// Decode an entry. Only the canonical encoding of a `manifest`, `release` or
+/// `list` entry, with exactly its fields, is accepted.
 pub fn decode_entry(bytes: &[u8]) -> Result<Entry, String> {
     let s = std::str::from_utf8(bytes).map_err(|_| "not an octet log entry")?;
     let rest = s.strip_prefix(ENTRY_TAG).and_then(|r| r.strip_prefix('\n')).ok_or("not an octet log entry")?;
     let (kind, body) = rest.split_once('\n').ok_or("not an octet log entry")?;
     match kind {
-        "manifest" | "release" => {}
-        "list" | "verdict-hour" => return Err(format!("this verifier does not decode {kind} entries yet")),
+        "manifest" | "release" | "list" => {}
+        "verdict-hour" => return Err(format!("this verifier does not decode {kind} entries yet")),
         _ => return Err("not an octet log entry".into()),
     }
     let v: Value = serde_json::from_str(body).map_err(|_| "entry body is not JSON")?;
@@ -486,6 +497,15 @@ pub fn decode_entry(bytes: &[u8]) -> Result<Entry, String> {
             .ok_or("manifest kid must be a root kid")?;
         let sha256 = str_of("sha256").filter(|h| is_hex(h, 64)).ok_or("manifest sha256 must be SHA-256 hex")?;
         return Ok(Entry::Manifest { seq, iat, kid: kid.to_owned(), sha256: sha256.to_owned() });
+    }
+    if kind == "list" {
+        only_fields(o, &["env", "list", "seq", "sha256"], kind)?;
+        let list = str_of("list").filter(|l| LIST_NAMES.contains(l)).ok_or("list must be edge-keys or revocations")?;
+        let env = str_of("env").filter(|e| !e.is_empty()).ok_or("list env must be a non-empty string")?;
+        // Unlike a manifest's, a list's seq may be 0.
+        let seq = o.get("seq").and_then(Value::as_u64).filter(|n| *n <= MAX_SAFE_INTEGER).ok_or("list seq must be a non-negative integer")?;
+        let sha256 = str_of("sha256").filter(|h| is_hex(h, 64)).ok_or("list sha256 must be SHA-256 hex")?;
+        return Ok(Entry::List { list: list.to_owned(), env: env.to_owned(), seq, sha256: sha256.to_owned() });
     }
     only_fields(o, &["tag", "commit", "files"], kind)?;
     let tag = str_of("tag").filter(|t| is_release_tag(t)).ok_or("release tag must be vX.Y.Z")?;
@@ -655,6 +675,21 @@ pub fn manifest_sha256(jws: &str) -> String {
     to_hex(&Sha256::digest(jws.trim().as_bytes()))
 }
 
+/// The SHA-256 (hex) a `list` entry records for a signed list: of the compact
+/// JWS with leading and trailing ASCII whitespace (tab, LF, FF, CR, space)
+/// removed, the log writer's rule. What is left must be a compact JWS
+/// (base64url and exactly two dots), or it is refused, so other whitespace
+/// (a no-break space, say) is refused rather than trimmed.
+pub fn list_sha256(jws: &str) -> Result<String, String> {
+    let t = jws.trim_matches(|c: char| c.is_ascii_whitespace());
+    let compact = t.bytes().filter(|&c| c == b'.').count() == 2
+        && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.');
+    if !compact {
+        return Err("the list is not a compact JWS".into());
+    }
+    Ok(to_hex(&Sha256::digest(t.as_bytes())))
+}
+
 /// Lowercase hex.
 pub fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -765,10 +800,45 @@ manifest
         assert!(decode_entry(extra.as_bytes()).unwrap_err().contains("unexpected field"));
         let float = String::from_utf8_lossy(ok).replace(r#""iat":1"#, r#""iat":1.0"#);
         assert!(decode_entry(float.as_bytes()).is_err());
-        assert!(decode_entry(b"octet-tlog/v1\nlist\n{}").unwrap_err().contains("does not decode"));
+        assert!(decode_entry(b"octet-tlog/v1\nverdict-hour\n{}").unwrap_err().contains("does not decode"));
         assert!(decode_entry(b"octet-tlog/v2\nmanifest\n{}").is_err());
         assert!(is_release_tag("v1.8.1") && is_release_tag("v2.0.0-rc.1"));
         assert!(!is_release_tag("1.8.1") && !is_release_tag("v1.8") && !is_release_tag("v1.8.1-"));
+    }
+
+    #[test]
+    fn a_list_hash_is_of_the_trimmed_compact_jws() {
+        let jws = "eyJhbGciOiJFUzI1NiJ9.eyJzZXEiOjB9.c2ln";
+        let want = to_hex(&Sha256::digest(jws.as_bytes()));
+        assert_eq!(list_sha256(jws).unwrap(), want);
+        assert_eq!(list_sha256(&format!("{jws}\n")).unwrap(), want);
+        assert_eq!(list_sha256(&format!(" \r\n{jws}\t\n")).unwrap(), want);
+        assert_eq!(list_sha256(&format!("\x0c{jws}\x0c")).unwrap(), want);
+        for bad in [&format!("\u{a0}{jws}"), &format!("{jws}\x0b"), "", "a.b", "a.b.c.d", "eyJ.e yJ.c2ln", "eyJ.eyJ.c2ln=", "eyJ.eyJ.c2l+", "{\"keys\":[]}"] {
+            assert!(list_sha256(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn list_entries_decode_with_exactly_their_fields() {
+        let h = "ab".repeat(32);
+        let entry = |body: &str| format!("octet-tlog/v1\nlist\n{body}");
+        let ok = entry(&format!(r#"{{"env":"prod","list":"revocations","seq":0,"sha256":"{h}"}}"#));
+        assert_eq!(
+            decode_entry(ok.as_bytes()),
+            Ok(Entry::List { list: "revocations".into(), env: "prod".into(), seq: 0, sha256: h.clone() })
+        );
+        let e = decode_entry(entry(&format!(r#"{{"env":"dev","list":"edge-keys","seq":7,"sha256":"{h}"}}"#)).as_bytes()).unwrap();
+        assert_eq!(e.kind(), "list");
+        let refused = |body: String| decode_entry(entry(&body).as_bytes()).unwrap_err();
+        assert!(refused(format!(r#"{{"env":"prod","list":"allow","seq":1,"sha256":"{h}"}}"#)).contains("edge-keys or revocations"));
+        assert!(refused(format!(r#"{{"env":"","list":"revocations","seq":1,"sha256":"{h}"}}"#)).contains("non-empty"));
+        assert!(refused(format!(r#"{{"env":"prod","list":"revocations","seq":-1,"sha256":"{h}"}}"#)).contains("non-negative"));
+        assert!(refused(format!(r#"{{"env":"prod","list":"revocations","seq":9007199254740992,"sha256":"{h}"}}"#)).contains("safe integers"));
+        assert!(refused(format!(r#"{{"env":"prod","list":"revocations","seq":1,"sha256":"{}"}}"#, "AB".repeat(32))).contains("SHA-256 hex"));
+        assert!(refused(format!(r#"{{"env":"prod","jws":"x","list":"revocations","seq":1,"sha256":"{h}"}}"#)).contains("unexpected field"));
+        assert!(refused(format!(r#"{{"env":"prod","list":"revocations","sha256":"{h}"}}"#)).contains("non-negative"));
+        assert_eq!(refused(format!(r#"{{"list":"revocations","env":"prod","seq":1,"sha256":"{h}"}}"#)), "entry is not canonical");
     }
 
     #[test]

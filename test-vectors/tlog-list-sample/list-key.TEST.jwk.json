@@ -1,0 +1,10 @@
+{
+  "kty": "EC",
+  "x": "z-BOZ_a2WkFwYHcup__8YjnU22E7tL-JDJBVMWH6RSc",
+  "y": "0xl98VfF-pQjyNJ7ltlXJwzp5KzWLYtZrviFpRa7j9w",
+  "crv": "P-256",
+  "kid": "TEST-list-key",
+  "alg": "ES256",
+  "use": "sig",
+  "octet_note": "TEST KEY: signs only this sample"
+}

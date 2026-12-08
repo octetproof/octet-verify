@@ -2211,16 +2211,11 @@ Exit codes: 0 verified (no check failed), 1 a check failed, 2 usage/IO error,
         parse_jwks(&load_text(src)?).map_err(|e| format!("{src}: {e}"))
     }
 
+    /// HTTPS only (or plain HTTP to a LAN-dev IP), no redirects: what is
+    /// fetched here is trust material, so it must not be swappable in transit.
     #[cfg(feature = "net")]
     fn fetch(url: &str) -> Result<String, String> {
-        ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .get(url)
-            .call()
-            .map_err(|e| format!("{url}: {e}"))?
-            .into_string()
-            .map_err(|e| format!("{url}: {e}"))
+        octet_verify::url_policy::fetch_text(url)
     }
 
     #[cfg(not(feature = "net"))]
@@ -2676,9 +2671,17 @@ Exit codes: 0 verified, 1 a check failed, 2 usage/IO error.
         // What the entry records.
         if let Some(v) = &verified {
             let want = want_sha.clone().or_else(|| {
-                artifact_bytes.as_ref().map(|b| match (&v.entry, std::str::from_utf8(b)) {
-                    (Entry::Manifest { .. }, Ok(text)) => manifest_sha256(text),
-                    _ => to_hex(&<sha2::Sha256 as sha2::Digest>::digest(b)),
+                artifact_bytes.as_ref().and_then(|b| match (&v.entry, std::str::from_utf8(b)) {
+                    (Entry::Manifest { .. }, Ok(text)) => Some(manifest_sha256(text)),
+                    // Trimmed, and it must be a compact JWS.
+                    (Entry::List { .. }, text) => match text.map_err(|_| "the list is not UTF-8".to_string()).and_then(list_sha256) {
+                        Ok(h) => Some(h),
+                        Err(e) => {
+                            check("artifact", Failed, e);
+                            None
+                        }
+                    },
+                    _ => Some(to_hex(&<sha2::Sha256 as sha2::Digest>::digest(b))),
                 })
             });
             if let Some(want) = want {
@@ -2698,6 +2701,14 @@ Exit codes: 0 verified, 1 a check failed, 2 usage/IO error.
                     (Entry::Manifest { seq, .. }, None) => {
                         check("artifact", Failed, format!("the entry records root manifest seq {seq} with another sha256"))
                     }
+                    (Entry::List { list, env, seq, sha256 }, None) if *sha256 == want => {
+                        check("artifact", Verified, format!("the {list} list seq {seq} ({env}), sha256 {want}"))
+                    }
+                    (Entry::List { list, env, seq, .. }, None) => {
+                        check("artifact", Failed, format!("the entry records the {list} list seq {seq} ({env}) with another sha256"))
+                    }
+                    (Entry::List { .. }, Some(_)) => check("artifact", Failed, "--name applies to a release entry; this is a list entry".into()),
+                    (other, _) => check("artifact", Failed, format!("this verifier cannot match an artifact to a {} entry", other.kind())),
                 }
             }
         }
@@ -2763,6 +2774,8 @@ Exit codes: 0 verified, 1 a check failed, 2 usage/IO error.
         match e {
             Entry::Manifest { seq, iat, kid, sha256 } => format!("root manifest seq {seq}, iat {iat}, signed by {kid}, sha256 {sha256}"),
             Entry::Release { tag, commit, files } => format!("release {tag}, commit {commit}, {} files", files.len()),
+            Entry::List { list, env, seq, sha256 } => format!("{list} list seq {seq} ({env}), sha256 {sha256}"),
+            other => format!("{} entry", other.kind()),
         }
     }
 
@@ -2770,6 +2783,8 @@ Exit codes: 0 verified, 1 a check failed, 2 usage/IO error.
         match e {
             Entry::Manifest { seq, iat, kid, sha256 } => json!({ "kind": "manifest", "seq": seq, "iat": iat, "kid": kid, "sha256": sha256 }),
             Entry::Release { tag, commit, files } => json!({ "kind": "release", "tag": tag, "commit": commit, "files": files }),
+            Entry::List { list, env, seq, sha256 } => json!({ "kind": "list", "list": list, "env": env, "seq": seq, "sha256": sha256 }),
+            other => json!({ "kind": other.kind() }),
         }
     }
 

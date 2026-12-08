@@ -4,6 +4,40 @@ All notable changes to `octet-verify` are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/).
 
+## [1.13.0] - 2026-12-07
+
+`list` entries in the browser's transparency log, and two security fixes: fetched
+JWKS and manifests must be HTTPS with no redirects, and a Play Integrity error
+body can no longer crash the run. `tlog::Entry` is now `#[non_exhaustive]`.
+
+### Added
+- **`list` log entries.** `octet-verify tlog` decodes the browser log's `list`
+  leaves: `list` (`edge-keys` or `revocations`), `env`, `seq` (may be 0) and the
+  `sha256` of the licence backend's signed list (its compact JWS with leading
+  and trailing ASCII whitespace removed), with the same canonical-JSON and
+  exact-field rules as the other kinds. `--artifact <jws>` or `--sha256` checks
+  a list against its leaf; a file that is not a compact JWS after trimming
+  FAILs. Library: `tlog::Entry::List`, `tlog::LIST_NAMES`, `tlog::list_sha256`.
+  Test vectors: `test-vectors/tlog-list-sample/` (a test log, test keys).
+
+### Changed
+- **`tlog::Entry` is `#[non_exhaustive]`.** A `match` on it outside this crate
+  needs a wildcard arm. The log adds kinds over time (`verdict-hour` is next), so
+  this makes the next one non-breaking.
+
+### Security
+- **Fetched JWKS and manifests must be HTTPS.** `browser-verdict` (`--jwks`,
+  `--challenge-jwks`, the root manifest) and `tlog` fetched URLs over plain
+  `http://` to any host and followed redirects, so anyone on the path could
+  swap the keys a verdict was checked against. Fetches now use the same URL
+  check as backend fetch (HTTPS, or plain HTTP only to a LAN-dev IP) and refuse
+  redirects; a 3xx is an error naming its target. Library:
+  `url_policy::fetch_text`, `url_policy::check_url_scheme`.
+
+### Fixed
+- A Play Integrity decode error body with a multi-byte character near its
+  200th byte no longer panics while being shortened for the report.
+
 ## [1.12.0] - 2026-11-30
 
 Cell-set answers for proofs whose bound query is an S2 cell set, and a security

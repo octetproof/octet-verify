@@ -1,0 +1,10 @@
+{
+  "quorum": 1,
+  "witnesses": [
+    {
+      "vkey": "example.com/octet-witness-TEST-ONLY+64a64989+BAP9DB4F6xezSc8o4mcSiESNLwpFnd/S6hXqHYXVSqIA",
+      "url": "https://example.com/octet-witness-TEST-ONLY/add-checkpoint",
+      "operator": "TEST witness: a throwaway key for this sample, no such service"
+    }
+  ]
+}

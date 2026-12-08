@@ -400,9 +400,14 @@ fn detail_is_array(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The first 200 characters of `s`, cut on a character boundary (a byte index
+/// could land inside a multi-byte character and panic).
 fn snippet(s: &str) -> String {
     let s = s.trim();
-    if s.len() <= 200 { s.to_string() } else { format!("{}…", &s[..200]) }
+    match s.char_indices().nth(200) {
+        None => s.to_string(),
+        Some((cut, _)) => format!("{}…", &s[..cut]),
+    }
 }
 
 fn read_capped<R: Read>(r: R) -> String {
@@ -791,6 +796,18 @@ mod tests {
         assert!(check_url_scheme("http://10.evil.com").is_err());
         assert!(check_url_scheme("http://192.168.evil.com").is_err());
         assert!(check_url_scheme("http://169.254.evil.com").is_err());
+    }
+
+    /// SECURITY regression: a multi-byte character across the cut must not
+    /// panic (a localized error page, say).
+    #[test]
+    fn snippet_cuts_on_a_char_boundary() {
+        let body = format!("{}é and more", "a".repeat(199));
+        let s = snippet(&body);
+        assert_eq!(s, format!("{}é…", "a".repeat(199)));
+        assert_eq!(snippet("short"), "short");
+        assert_eq!(snippet(&"ü".repeat(200)), "ü".repeat(200));
+        assert_eq!(snippet(&"ü".repeat(201)), format!("{}…", "ü".repeat(200)));
     }
 
     /// A one-shot local HTTP server: answers the first request with `response`

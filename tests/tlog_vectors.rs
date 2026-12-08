@@ -70,6 +70,7 @@ fn every_leaf_is_in_the_signed_checkpoint() {
                     serde_json::from_value(e["body"]["files"].clone()).unwrap();
                 assert_eq!(files, &want);
             }
+            other => panic!("leaf {i}: unexpected {} entry in the size-7 pack", other.kind()),
         }
     }
 }
@@ -403,4 +404,92 @@ fn the_cli_checks_a_bundle_and_moves_the_kept_head_forward() {
     assert_eq!(run(&[&leaf8, "--manifest", &seq4, "--artifact", &seq4, "--now", &now, "--state", st]), Some(0));
     assert_eq!(run(&[&leaf8, "--manifest", &seq4, "--artifact", &seq1]), Some(1), "leaf 8 is not seq 1");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A `list` leaf in a one-leaf test log verifies end to end: checkpoint, witness
+/// quorum, inclusion, entry. The entry records only the JWS hash.
+#[test]
+fn a_list_leaf_verifies_in_a_test_log() {
+    let log = SigningKey::from_bytes(&[1; 32]);
+    let w = SigningKey::from_bytes(&[2; 32]);
+    let jws = "eyJhbGciOiJFUzI1NiJ9.eyJzZXEiOjN9.c2ln";
+    let sha = to_hex(&<sha2::Sha256 as sha2::Digest>::digest(jws.as_bytes()));
+    let entry = format!(r#"octet-tlog/v1
+list
+{{"env":"prod","list":"edge-keys","seq":3,"sha256":"{sha}"}}"#);
+    let root = leaf_hash(entry.as_bytes());
+    let bundle = json!({
+        "v": 1, "index": 0, "size": 1, "path": [],
+        "entry": B64.encode(entry.as_bytes()),
+        "checkpoint": signed_checkpoint(&log, 1, root, &[("w1.test", &w, 1_900_000_000)]),
+    });
+    let policy = CheckpointPolicy {
+        logs: vec![NoteKey::new(ORIGIN, 1, log.verifying_key().as_bytes()).unwrap()],
+        witnesses: vec![NoteKey::new("w1.test", 4, w.verifying_key().as_bytes()).unwrap()],
+        quorum: 1,
+        now_unix: Some(2_000_000_000),
+    };
+    let v = verify_bundle(&parse_bundle(&bundle.to_string()).unwrap(), &policy).unwrap();
+    assert_eq!(v.entry, Entry::List { list: "edge-keys".into(), env: "prod".into(), seq: 3, sha256: sha });
+
+    // An entry edited after logging no longer matches the root.
+    let mut edited = bundle.clone();
+    edited["entry"] = json!(B64.encode(entry.replace(r#""seq":3"#, r#""seq":4"#).as_bytes()));
+    assert!(verify_bundle(&parse_bundle(&edited.to_string()).unwrap(), &policy).is_err());
+}
+
+/// The browser team's sample pack (test-vectors/tlog-list-sample/, test keys
+/// only): a `list` leaf in a 4-leaf test log, cosigned at quorum 1. Pinned
+/// with the log and witness keys it came with.
+#[test]
+fn the_browser_list_sample_verifies() {
+    let dir = format!("{}/test-vectors/tlog-list-sample", env!("CARGO_MANIFEST_DIR"));
+    let file = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
+    let expected: Value = serde_json::from_str(&file("expected.json")).unwrap();
+    let wl: Value = serde_json::from_str(&file("witness-list.TEST.json")).unwrap();
+    assert_eq!(wl["witnesses"][0]["vkey"].as_str().unwrap(), file("witness.TEST.vkey").trim());
+    let policy = |quorum| CheckpointPolicy {
+        logs: vec![NoteKey::from_vkey(file("log.TEST.vkey").trim()).unwrap()],
+        witnesses: vec![NoteKey::from_vkey(file("witness.TEST.vkey").trim()).unwrap()],
+        quorum,
+        now_unix: expected["cosignedAt"].as_u64(),
+    };
+    let b = parse_bundle(&file("bundle.json")).unwrap();
+    assert_eq!(String::from_utf8(b.entry.clone()).unwrap(), expected["entryText"].as_str().unwrap());
+    let v = verify_bundle(&b, &policy(wl["quorum"].as_u64().unwrap() as usize)).unwrap();
+    assert_eq!((v.index, v.checkpoint.head.size), (2, 4));
+    assert_eq!(v.checkpoint.head.origin, expected["origin"].as_str().unwrap());
+    let body = &expected["entry"]["body"];
+    let Entry::List { list, env, seq, sha256 } = &v.entry else { panic!("not a list entry: {:?}", v.entry) };
+    assert_eq!((list.as_str(), env.as_str(), *seq), ("revocations", "test", 0));
+    assert_eq!(Some(sha256.as_str()), body["sha256"].as_str());
+
+    // The stand-in list ends in a newline; the leaf's hash is over the JWS without it.
+    let jws = file("revocations.TEST.jws");
+    assert!(jws.ends_with('\n'));
+    assert_eq!(&list_sha256(&jws).unwrap(), sha256);
+    assert_ne!(&to_hex(&<sha2::Sha256 as sha2::Digest>::digest(jws.as_bytes())), sha256);
+
+    // Its signature checks with the sample's list key, so the stand-in is a real
+    // ES256 JWS (the tlog check itself only compares the hash).
+    use p256::ecdsa::{signature::Verifier as _, Signature, VerifyingKey};
+    let jwk: Value = serde_json::from_str(&file("list-key.TEST.jwk.json")).unwrap();
+    let coord = |c: &str| B64.decode(jwk[c].as_str().unwrap()).unwrap();
+    let key = VerifyingKey::from_encoded_point(&p256::EncodedPoint::from_affine_coordinates(
+        coord("x").as_slice().into(),
+        coord("y").as_slice().into(),
+        false,
+    ))
+    .unwrap();
+    let t = jws.trim();
+    let (input, sig) = t.rsplit_once('.').unwrap();
+    let sig = Signature::from_slice(&B64.decode(sig).unwrap()).unwrap();
+    key.verify(input.as_bytes(), &sig).unwrap();
+
+    // A tampered entry, or no witness, refuses the bundle.
+    let mut bad: Value = serde_json::from_str(&file("bundle.json")).unwrap();
+    bad["entry"] = json!(B64.encode(expected["entryText"].as_str().unwrap().replace("\"seq\":0", "\"seq\":1")));
+    assert!(verify_bundle(&parse_bundle(&bad.to_string()).unwrap(), &policy(1)).is_err());
+    let no_witness = CheckpointPolicy { witnesses: vec![NoteKey::from_vkey(WITNESS_VKEY).unwrap()], ..policy(1) };
+    assert!(verify_bundle(&b, &no_witness).is_err());
 }

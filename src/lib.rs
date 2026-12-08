@@ -69,7 +69,7 @@ pub mod integrity;
 #[cfg(feature = "net")]
 pub mod backend;
 #[cfg(feature = "net")]
-mod url_policy;
+pub mod url_policy;
 
 // Re-export prost so downstream code can encode/decode without pinning a
 // matching prost version of its own.

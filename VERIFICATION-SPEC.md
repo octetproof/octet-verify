@@ -787,7 +787,10 @@ octet-verify browser-verdict <verdict-token> [--jwks <url|file> | --archive]
     [--now <unix-seconds>] [--json]
 ```
 
-A URL needs `--features net`; a JWKS file works offline. The library entry point
+A URL needs `--features net`; a JWKS file works offline. A fetched URL must be
+`https://` (plain `http://` only to a LAN-dev IP, as in §7), and redirects are not
+followed: the JWKS and manifest are trust material, so they must not be
+swappable in transit. The library entry point
 is `browser::verify_browser_verdict`, or `browser::verify_browser_verdict_with`
 to pass a `v=4` session's revisions (§9.2a).
 
@@ -1083,11 +1086,14 @@ this verifier does not check yet). `index` and `size` are at most 2^53 − 1, an
    |---|---|
    | `manifest` | `seq`, `iat` (positive integers), `kid` (the root that signed it), `sha256` (hex SHA-256 of the manifest's compact JWS, trimmed) |
    | `release` | `tag` (`vX.Y.Z[-pre]`), `commit` (40 hex), `files` (plain file name → hex SHA-256, at least one) |
+   | `list` | `list` (`edge-keys` or `revocations`), `env` (non-empty string), `seq` (non-negative integer, the list's own), `sha256` (hex SHA-256 of the licence backend's compact JWS with leading and trailing ASCII whitespace removed) |
 
-   Other kinds (`list`, `verdict-hour`) are refused for now.
+   Other kinds (`verdict-hour`) are refused for now. A `list` entry logs only the
+   hash: the JWS names partners.
 5. **Artifact** (with `--sha256` or `--artifact`). A release entry must list the
-   digest, under `--name` when given; a manifest entry must record it. `--artifact`
-   hashes the file, trimmed when the entry is a manifest's.
+   digest, under `--name` when given; a manifest or list entry must record it.
+   `--artifact` hashes the file, trimmed when the entry is a manifest's or a
+   list's; a list file that is not a compact JWS after trimming FAILs.
 6. **Consistency** (with `--state`). The state file holds the tree head kept from
    before, `{origin, size, root}`. The checkpoint must be the same log's; at the
    same size it must have the same root (another root is a fork); at another size
