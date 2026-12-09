@@ -792,7 +792,7 @@ A URL needs `--features net`; a JWKS file works offline. A fetched URL must be
 followed: the JWKS and manifest are trust material, so they must not be
 swappable in transit. The library entry point
 is `browser::verify_browser_verdict`, or `browser::verify_browser_verdict_with`
-to pass a `v=4` session's revisions (§9.2a).
+to pass a `v=4` or `v=5` session's revisions (§9.2a).
 
 ### 9.1 Inputs
 
@@ -811,14 +811,16 @@ the same `kid` are refused.
 ### 9.2 Checks
 
 Each check reports `VERIFIED`, `FAILED`, `NOT-CHECKED`, `WARN` (the root
-manifest, §9.3, and a `v=4` verdict that is not final, §9.2a), or `ATTESTED`
+manifest, §9.3, a `v=4` or `v=5` verdict that is not final, §9.2a, and a `v=5`
+location that is not `clean`, §9.2b), or `ATTESTED`
 (5 below).
 The verdict passes when no check FAILED and `verdict-jws` VERIFIED. If
 `verdict-jws` fails, every other check is NOT-CHECKED and the claims are not
 reported.
 
-1. **`verdict-jws`.** `typ` is `octet-browser-verdict+jwt;v=1`, `v=2`, `v=3` or
-   `v=4` (the suffix versions the claim set; `v=4` is §9.2a). The key is the one the header `kid`
+1. **`verdict-jws`.** `typ` is `octet-browser-verdict+jwt;v=1`, `v=2`, `v=3`,
+   `v=4` or `v=5` (the suffix versions the claim set; `v=4` is §9.2a, `v=5` is
+   §9.2b). The key is the one the header `kid`
    names, and the `alg` must match it: `ES256` with an EC P-256 key (signature
    is IEEE P1363 raw `r‖s`, 64 bytes, not DER) or `EdDSA` with an OKP Ed25519
    key. Any other pairing is refused, as is a header `alg` that differs from the
@@ -886,8 +888,8 @@ token is:
 | `revision` | an integer of 1 or more, counting up within one `sessionRef`; required |
 | `incomplete` | absent, or `true` on a `final` token: layer 2 never arrived, so octet closed the session with the provisional verdict's fields |
 
-**`verdict-stage`** (`v=4`; also any `v=1`–`v=3` token carrying one of these
-claims, which FAILS). It FAILS when:
+**`verdict-stage`** (`v=4`; `v=5` when it carries any of these claims, §9.2b;
+also any `v=1`–`v=3` token carrying one of them, which FAILS). It FAILS when:
 
 - `stage` or `revision` is missing or invalid, or `incomplete` is anything but
   absent or `true` on a `final` token;
@@ -903,8 +905,9 @@ claims, which FAILS). It FAILS when:
 Otherwise it is VERIFIED for a `final` token that is not `incomplete`, and **WARN**
 for a provisional or incomplete-final one. The chain check is unchanged.
 
-**Acting on it.** `BrowserReport::is_final()` is true for a `v=1`–`v=3` token and
-for a `v=4` `final` that is not `incomplete`. `passes_gate(accept_provisional)`
+**Acting on it.** `BrowserReport::is_final()` is true for a `v=1`–`v=3` token, a
+`v=5` token without these claims, and a `v=4` or `v=5` `final` that is not
+`incomplete`. `passes_gate(accept_provisional)`
 is `is_valid()` and, unless the caller accepts a provisional verdict, `is_final()`.
 A provisional verdict is fine for showing a page, not for a gated action (a
 deposit, a withdrawal, a KYC or geofencing gate); an incomplete final is no
@@ -916,6 +919,35 @@ it in, and stores `next_revisions()` after each valid token. A higher revision
 replaces a lower one; the exact numbers carry no other meaning. The CLI keeps it
 in `--revision-store <file>`, a JSON object keyed by `sessionRef`, written only
 after a valid token.
+
+### 9.2b The device's position (`v=5`)
+
+A session whose partner asked octet for the device's position gets `v=5` tokens:
+every `v=3` claim, plus `location` when the browser gave a position. A licence
+on the early verdict too gets `v=5` tokens that also carry `stage`, `revision`
+and `incomplete`, with the `v=4` rules (§9.2a); without the early verdict a
+`v=5` token carries none of the three.
+
+| `location` field | Rule |
+|---|---|
+| `check` | required: `"clean"` (octet's location checks found nothing against the position), `"flagged"` (octet does not trust the position), `"unchecked"` (octet could not check it) or `"pending"` (a provisional revision, before the rest of the read) |
+| `lat`, `lon` | degrees, `lat` in [-90, 90] and `lon` in [-180, 180], rounded by octet to 5 decimal places |
+| `accuracyM` | the accuracy radius, an integer of 1 or more, in metres |
+
+With `clean`, `lat`, `lon` and `accuracyM` are all present. With any other
+`check` the token carries `check` alone: octet returns coordinates only once its
+checks have run and found nothing against them.
+
+**`verdict-location`** (`v=5`; also any other version carrying `location`, which
+FAILS). It FAILS when `location` is not an object, `check` is missing or not
+one of the four values, a `clean` location lacks a coordinate, any other
+location carries one, a value is out of range or of the wrong type, or `check` is
+`pending` on a token whose `stage` is not `provisional`. Otherwise it is VERIFIED
+for `clean` and **WARN** for `flagged`, `unchecked` and `pending`. A WARN does
+not make the token invalid. A `v=5` token without `location` reads
+NOT-CHECKED. `BrowserReport::location()` returns the position (`None` when absent
+or malformed). The position, like the verdict, is octet's statement: the check
+proves octet signed it, not that the device was there.
 
 The digests themselves are defined as: `s0 = SHA-256(challenge token)`,
 `s1.bundle = SHA-256(signed bundle JSON)`, `s1.sig = SHA-256(raw S1 signature)`,
@@ -996,12 +1028,14 @@ one in its WARN grace still is.
 
 `--json` emits `valid` (no check failed), `verdict` (`VERIFIED`, `INCONCLUSIVE`
 or `FAILED`), `passes_gate`, `version` (the `typ` suffix), `stage`, `revision`
-and `incomplete` (`v=4`, else `null`), `lid` (when the session
+and `incomplete` (`v=4`, or `v=5` with the early verdict, else `null`),
+`location` (`v=5`: `lat`, `lon`, `accuracyM`, `check`, the coordinates `null`
+unless `clean`; else `null`), `lid` (when the session
 link verified), `manifest_seq` (when the root manifest verified),
 `client_net_match` (the signed `clientNetMatch`, or `null`), `claims`
 (only when `verdict-jws` VERIFIED) and `checks`
 (`name` / `status` / `detail`). Exit codes: `0` no check failed, `1` a check
-failed, `2` usage, IO or JWKS error, `3` a valid `v=4` verdict that is not final
+failed, `2` usage, IO or JWKS error, `3` a valid `v=4` or `v=5` verdict that is not final
 (provisional, or final but incomplete), unless `--accept-provisional`.
 
 Golden vectors in `test-vectors/browser-verdict-chain/`: `chain-vector.json`

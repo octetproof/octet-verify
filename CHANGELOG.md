@@ -4,6 +4,23 @@ All notable changes to `octet-verify` are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/).
 
+## [1.14.0] - 2026-12-08
+
+Browser verdict tokens `v=5`, which carry the device's position.
+
+### Added
+- **Browser verdict `v=5`, the device's position.** The browser profile accepts
+  `octet-browser-verdict+jwt;v=5`: the `v=3` claims plus an optional
+  `location`, and optionally the `v=4` early-verdict claims under the same
+  rules. A new `verdict-location` check validates `location`: `check` is
+  `clean`, `flagged`, `unchecked` or `pending`; a `clean` location carries `lat`
+  in [-90, 90], `lon` in [-180, 180] and an integer `accuracyM` of 1 or more, and
+  any other carries no coordinates; `pending` only on a provisional token.
+  It is VERIFIED for `clean` and WARN otherwise. `location` in any other version
+  FAILS. Library: `BrowserReport::location()`, `VerdictLocation`,
+  `LocationCheck`. The CLI prints the signed location, and `--json` adds
+  `location`.
+
 ## [1.13.0] - 2026-12-07
 
 `list` entries in the browser's transparency log, and two security fixes: fetched

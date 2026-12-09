@@ -265,7 +265,7 @@ fn wrong_typ_iss_and_alg_are_refused() {
     let v = vector();
     let keys = || vec![ed_jwk("k1", json!({}))];
     let c = base_claims(&v, T);
-    let r = run_own(&ed_token(H("octet-browser-verdict+jwt;v=5"), c.clone()), keys(), T);
+    let r = run_own(&ed_token(H("octet-browser-verdict+jwt;v=6"), c.clone()), keys(), T);
     assert_eq!(r.status("verdict-jws"), Some(Failed));
     // v=4 is known, but a v=3 claim set under it lacks stage and revision.
     let r = run_own(&ed_token(H("octet-browser-verdict+jwt;v=4"), c.clone()), keys(), T);
@@ -1285,5 +1285,219 @@ fn v4_cli_exit_codes_and_revision_store() {
     let (code, out) = run(prov(), &s);
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains("lower than revision 2"), "{out}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --- v=5: the device's position ----------------------------------------------
+
+use octet_verify::browser::LocationCheck;
+
+const V5: &str = "octet-browser-verdict+jwt;v=5";
+
+fn at(check: &str) -> Value {
+    json!({ "lat": 51.50722, "lon": -0.12759, "accuracyM": 19, "check": check })
+}
+
+/// The golden v=3 claims, plus `location` when given.
+fn v5_claims(location: Option<Value>) -> Value {
+    let mut c = base_claims(&vector(), T);
+    if let Some(l) = location {
+        c["location"] = l;
+    }
+    c
+}
+
+fn own_typ(typ: &str, c: Value) -> BrowserReport {
+    let keys = jwks(&[&ed_jwk("k1", json!({}))]);
+    run_with(&ed_token(H(typ), c), &keys, T, None)
+}
+
+#[test]
+fn v5_valid_locations() {
+    // clean: the position, verified as octet signed it.
+    let r = own_typ(V5, v5_claims(Some(at("clean"))));
+    assert!(r.is_valid(), "{:?}", r.checks);
+    assert_eq!(r.version, Some(5));
+    assert_eq!(r.status("verdict-location"), Some(Verified));
+    assert_eq!(r.status("verdict-stage"), None, "no early verdict, no stage check");
+    let l = r.location().unwrap();
+    assert_eq!((l.lat, l.lon, l.accuracy_m, l.check), (Some(51.50722), Some(-0.12759), Some(19), LocationCheck::Clean));
+    assert!(r.is_final() && r.passes_gate(false));
+
+    // flagged: no coordinates, still a valid token.
+    let r = own_typ(V5, v5_claims(Some(json!({ "check": "flagged" }))));
+    assert!(r.is_valid(), "{:?}", r.checks);
+    assert_eq!(r.status("verdict-location"), Some(Warning));
+    let l = r.location().unwrap();
+    assert_eq!((l.lat, l.lon, l.accuracy_m, l.check), (None, None, None, LocationCheck::Flagged));
+
+    // unchecked: no coordinates.
+    let r = own_typ(V5, v5_claims(Some(json!({ "check": "unchecked" }))));
+    assert!(r.is_valid(), "{:?}", r.checks);
+    assert_eq!(r.status("verdict-location"), Some(Warning));
+    assert_eq!(r.location().unwrap().check, LocationCheck::Unchecked);
+
+    // pending on a provisional revision: no coordinates.
+    let mut c = v4_claims("provisional", json!(1), 1, 0.7);
+    c["location"] = json!({ "check": "pending" });
+    let r = own_typ(V5, c);
+    assert!(r.is_valid(), "{:?}", r.checks);
+    assert_eq!(r.status("verdict-location"), Some(Warning));
+    assert_eq!(r.location().unwrap().check, LocationCheck::Pending);
+    assert_eq!((r.stage(), r.revision()), (Some(VerdictStage::Provisional), Some(1)));
+    assert!(!r.is_final() && !r.passes_gate(false) && r.passes_gate(true));
+
+    // Boundaries are in range; accuracyM 1 is the smallest.
+    let r = own_typ(V5, v5_claims(Some(json!({ "lat": -90, "lon": 180, "accuracyM": 1, "check": "clean" }))));
+    assert!(r.is_valid(), "{:?}", r.checks);
+}
+
+#[test]
+fn v5_without_location_and_with_stage_claims() {
+    // No fix: no location, a plain v=3-style verdict.
+    let r = own_typ(V5, v5_claims(None));
+    assert!(r.is_valid(), "{:?}", r.checks);
+    assert_eq!(r.status("verdict-location"), Some(NotChecked));
+    assert_eq!(r.location(), None);
+    assert!(r.is_final() && r.passes_gate(false));
+    assert_eq!(r.next_revisions(None), None);
+
+    // With the early verdict: v=4's rules apply.
+    let mut c = v4_claims("final", json!(2), 2, 0.9);
+    c["location"] = at("clean");
+    let r = own_typ(V5, c);
+    assert!(r.is_valid(), "{:?}", r.checks);
+    assert_eq!(r.status("verdict-stage"), Some(Verified));
+    assert!(r.is_final());
+    assert_eq!(r.next_revisions(None), Some(SessionRevisions { highest: 2, final_revision: Some(2) }));
+
+    let mut c = v4_claims("final", json!(2), 1, 0.7);
+    c["incomplete"] = json!(true);
+    let r = own_typ(V5, c);
+    assert!(r.is_valid() && r.incomplete() && !r.is_final(), "{:?}", r.checks);
+
+    // Bad stage claims fail as in v=4, location or not.
+    for (c, why) in [
+        (v4_claims("draft", json!(1), 1, 0.7), "stage draft"),
+        (v4_claims("final", json!(0), 1, 0.9), "revision 0"),
+        (v4_claims("final", json!(1.5), 1, 0.9), "fractional revision"),
+        (v4_claims("provisional", json!(1), 1, 0.9), "provisional above 0.7"),
+    ] {
+        let r = own_typ(V5, c);
+        assert_eq!(r.status("verdict-stage"), Some(Failed), "{why}: {:?}", r.checks);
+        assert!(!r.is_valid(), "{why}");
+    }
+    let mut c = v4_claims("provisional", json!(1), 1, 0.7);
+    c["incomplete"] = json!(true);
+    assert_eq!(own_typ(V5, c).status("verdict-stage"), Some(Failed), "incomplete on provisional");
+    let mut c = v5_claims(None);
+    c["revision"] = json!(1);
+    assert_eq!(own_typ(V5, c).status("verdict-stage"), Some(Failed), "revision without stage");
+}
+
+#[test]
+fn v5_location_rules() {
+    let fails = |c: Value, why: &str| {
+        let r = own_typ(V5, c);
+        assert_eq!(r.status("verdict-location"), Some(Failed), "{why}: {:?}", r.checks);
+        assert!(!r.is_valid(), "{why}");
+        assert_eq!(r.location(), None, "{why}");
+    };
+    let loc = |f: &dyn Fn(&mut Value)| {
+        let mut l = at("clean");
+        f(&mut l);
+        v5_claims(Some(l))
+    };
+    fails(v5_claims(Some(json!("51.5,-0.1"))), "not an object");
+    fails(v5_claims(Some(json!({ "check": "flagged", "lat": 51.5, "lon": -0.1, "accuracyM": 19 }))), "flagged with coordinates");
+    fails(v5_claims(Some(json!({ "check": "flagged", "accuracyM": 19 }))), "flagged with accuracyM");
+    fails(v5_claims(Some(at("unchecked"))), "unchecked with coordinates");
+    fails(v5_claims(Some(json!({ "check": "unchecked", "lat": 51.5 }))), "unchecked with lat");
+    let mut c = v4_claims("provisional", json!(1), 1, 0.7);
+    c["location"] = at("pending");
+    fails(c, "pending with coordinates");
+    fails(loc(&|l| { l.as_object_mut().unwrap().remove("check"); }), "missing check");
+    fails(loc(&|l| l["check"] = json!("spoofed")), "bad check value");
+    fails(loc(&|l| l["check"] = json!(1)), "check not a string");
+    fails(loc(&|l| { l.as_object_mut().unwrap().remove("lat"); }), "clean without lat");
+    fails(loc(&|l| { l.as_object_mut().unwrap().remove("accuracyM"); }), "clean without accuracyM");
+    fails(loc(&|l| l["lat"] = json!(90.00001)), "lat above 90");
+    fails(loc(&|l| l["lat"] = json!(-91)), "lat below -90");
+    fails(loc(&|l| l["lon"] = json!(180.5)), "lon above 180");
+    fails(loc(&|l| l["lat"] = json!("51.5")), "lat as a string");
+    fails(loc(&|l| l["accuracyM"] = json!(0)), "accuracyM 0");
+    fails(loc(&|l| l["accuracyM"] = json!(19.5)), "fractional accuracyM");
+    fails(loc(&|l| l["accuracyM"] = json!(-3)), "negative accuracyM");
+    // pending is only for a provisional revision.
+    let mut c = v4_claims("final", json!(2), 2, 0.9);
+    c["location"] = json!({ "check": "pending" });
+    fails(c, "pending on a final");
+    fails(v5_claims(Some(json!({ "check": "pending" }))), "pending without the early verdict");
+}
+
+#[test]
+fn location_only_in_v5() {
+    for typ in ["octet-browser-verdict+jwt;v=1", "octet-browser-verdict+jwt;v=2", "octet-browser-verdict+jwt;v=3"] {
+        let mut c = v5_claims(Some(at("clean")));
+        if !typ.ends_with("v=3") {
+            c.as_object_mut().unwrap().remove("chain");
+            c.as_object_mut().unwrap().remove("chain_root");
+        }
+        let r = own_typ(typ, c);
+        assert_eq!(r.status("verdict-location"), Some(Failed), "{typ}: {:?}", r.checks);
+        assert!(!r.is_valid() && r.location().is_none(), "{typ}");
+    }
+    let mut c = v4_claims("final", json!(1), 1, 0.9);
+    c["location"] = json!({ "check": "flagged" });
+    let r = own_typ(V4, c);
+    assert_eq!(r.status("verdict-location"), Some(Failed), "{:?}", r.checks);
+    assert!(!r.is_valid() && r.location().is_none());
+    // A v=3 or v=4 token without location has no location check at all.
+    assert_eq!(own_typ("octet-browser-verdict+jwt;v=3", v5_claims(None)).status("verdict-location"), None);
+}
+
+/// The CLI shows the signed location in both outputs.
+#[test]
+fn v5_cli_shows_the_location() {
+    let dir = std::env::temp_dir().join(format!("octet-v5-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let jwks_file = dir.join("jwks.json");
+    std::fs::write(&jwks_file, json!({ "keys": [ed_jwk("k1", json!({}))] }).to_string()).unwrap();
+    let roots = dir.join("roots.json");
+    std::fs::write(&roots, r#"{"roots":[]}"#).unwrap();
+    let run = |c: Value, extra: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_octet-verify"))
+            .arg("browser-verdict")
+            .arg(ed_token(H(V5), c))
+            .args(["--jwks", jwks_file.to_str().unwrap(), "--roots", roots.to_str().unwrap(), "--now", &T.to_string()])
+            .args(extra)
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    let (code, out) = run(v5_claims(Some(at("clean"))), &[]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("location (signed): lat=51.50722 lon=-0.12759 accuracyM=19 check=clean"), "{out}");
+    let (_, out) = run(v5_claims(Some(json!({ "check": "flagged" }))), &[]);
+    assert!(out.contains("location (signed): check=flagged") && out.contains("no coordinates"), "{out}");
+
+    let (_, j) = run(v5_claims(Some(at("clean"))), &["--json"]);
+    let j: Value = serde_json::from_str(&j).unwrap();
+    assert_eq!(j["version"], json!(5));
+    assert_eq!(j["location"], json!({ "lat": 51.50722, "lon": -0.12759, "accuracyM": 19, "check": "clean" }));
+    assert_eq!((j["stage"].clone(), j["incomplete"].clone()), (Value::Null, Value::Null));
+    let (_, j) = run(v5_claims(Some(json!({ "check": "flagged" }))), &["--json"]);
+    let j: Value = serde_json::from_str(&j).unwrap();
+    assert_eq!(j["location"], json!({ "lat": null, "lon": null, "accuracyM": null, "check": "flagged" }));
+
+    let mut c = v4_claims("provisional", json!(1), 1, 0.7);
+    c["location"] = json!({ "check": "pending" });
+    let (code, out) = run(c, &[]);
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains("stage=provisional revision=1") && out.contains("check=pending"), "{out}");
+    let (code, j) = run(v5_claims(None), &["--json"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(serde_json::from_str::<Value>(&j).unwrap()["location"], Value::Null);
     std::fs::remove_dir_all(&dir).ok();
 }

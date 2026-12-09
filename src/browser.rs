@@ -25,13 +25,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// Accepted JWS `typ` values; the suffix versions the claim set.
-const VERDICT_TYPS: [(&str, u8); 4] = [
+const VERDICT_TYPS: [(&str, u8); 5] = [
     ("octet-browser-verdict+jwt;v=1", 1),
     ("octet-browser-verdict+jwt;v=2", 2),
     ("octet-browser-verdict+jwt;v=3", 3),
     ("octet-browser-verdict+jwt;v=4", 4),
+    ("octet-browser-verdict+jwt;v=5", 5),
 ];
-/// The v=4 early-verdict claims; a v=1–v=3 token carries none of them.
+/// The early-verdict claims: required in v=4, all or none in v=5, never in v=1–v=3.
 const STAGE_CLAIMS: [&str; 3] = ["stage", "revision", "incomplete"];
 /// A provisional verdict (and an incomplete final, which keeps its fields) is
 /// judged on layer 1 alone, and octet caps its confidence at this.
@@ -256,7 +257,7 @@ pub fn verify_manifest(jws: &str, roots: &[Jwk]) -> Result<Manifest, String> {
     })
 }
 
-/// What a caller has already accepted for one `sessionRef` (v=4 early verdict).
+/// What a caller has already accepted for one `sessionRef` (the v=4 or v=5 early verdict).
 /// Persist it per session after each accepted token, from
 /// [`BrowserReport::next_revisions`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -270,12 +271,52 @@ pub struct SessionRevisions {
 /// Options for [`verify_browser_verdict_with`]. The default is a stateless check.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BrowserVerdictOptions {
-    /// What has been accepted for this token's `sessionRef`. With it, a v=4 token
+    /// What has been accepted for this token's `sessionRef`. With it, a v=4 or v=5 token
     /// with a lower `revision`, or a second `final`, FAILS. `None`: nothing yet.
     pub prior: Option<SessionRevisions>,
 }
 
-/// A v=4 token's `stage`.
+/// The `check` of a v=5 token's `location`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocationCheck {
+    /// octet's location checks ran and found nothing against the position.
+    Clean,
+    /// octet does not trust the position; the token carries no coordinates.
+    Flagged,
+    /// The collector sent no facts about the location API, so nothing was
+    /// checked; the token carries no coordinates.
+    Unchecked,
+    /// A provisional revision, before the rest of the read; the token carries
+    /// no coordinates.
+    Pending,
+}
+
+impl LocationCheck {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LocationCheck::Clean => "clean",
+            LocationCheck::Flagged => "flagged",
+            LocationCheck::Unchecked => "unchecked",
+            LocationCheck::Pending => "pending",
+        }
+    }
+}
+
+/// A v=5 token's signed `location`: the device's own position as octet
+/// reported it. `lat`, `lon` and `accuracy_m` are all `Some` exactly when
+/// `check` is [`LocationCheck::Clean`], and all `None` otherwise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct VerdictLocation {
+    /// Degrees, rounded by octet to 5 decimal places.
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    /// The accuracy radius, whole metres, at least 1.
+    pub accuracy_m: Option<u64>,
+    pub check: LocationCheck,
+}
+
+/// A v=4 or v=5 token's `stage`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerdictStage {
     /// Judged on layer 1 alone.
@@ -336,10 +377,22 @@ impl BrowserReport {
     }
 
     fn v4_claim(&self, f: &str) -> Option<&Value> {
-        self.claims.as_ref().filter(|_| self.version == Some(4))?.get(f)
+        self.claims.as_ref().filter(|_| matches!(self.version, Some(4 | 5)))?.get(f)
     }
 
-    /// The signed `stage` of a v=4 token; `None` for v=1–v=3 or an unverified token.
+    /// The signed `location` of a v=5 token, when it passed the
+    /// `verdict-location` check. `None` for any other version, an unverified
+    /// token, no position, or a malformed one.
+    pub fn location(&self) -> Option<VerdictLocation> {
+        if self.status("verdict-location") == Some(BrowserStatus::Failed) {
+            return None;
+        }
+        let loc = self.claims.as_ref().filter(|_| self.version == Some(5))?.get("location")?;
+        parse_location(loc).ok()
+    }
+
+    /// The signed `stage` of a v=4 or v=5 token; `None` for v=1–v=3, a v=5 token
+    /// without the early verdict, or an unverified token.
     pub fn stage(&self) -> Option<VerdictStage> {
         match self.v4_claim("stage")?.as_str()? {
             "provisional" => Some(VerdictStage::Provisional),
@@ -348,22 +401,24 @@ impl BrowserReport {
         }
     }
 
-    /// The signed `revision` of a v=4 token.
+    /// The signed `revision` of a v=4 or v=5 token.
     pub fn revision(&self) -> Option<u64> {
         self.v4_claim("revision")?.as_u64()
     }
 
-    /// True when a v=4 final token carries `incomplete: true` (layer 2 never arrived).
+    /// True when a v=4 or v=5 final token carries `incomplete: true` (layer 2 never arrived).
     pub fn incomplete(&self) -> bool {
         self.v4_claim("incomplete").and_then(Value::as_bool) == Some(true)
     }
 
-    /// The session's verdict, to act on as such: a v=1–v=3 token, or a v=4
-    /// `final` that is not `incomplete`. A provisional or incomplete-final token
-    /// is genuine but judged on layer 1 alone.
+    /// The session's verdict, to act on as such: a v=1–v=3 token, a v=5 token
+    /// without the early verdict, or a v=4 or v=5 `final` that is not
+    /// `incomplete`. A provisional or incomplete-final token is genuine but
+    /// judged on layer 1 alone.
     pub fn is_final(&self) -> bool {
         match self.version {
-            Some(4) => self.stage() == Some(VerdictStage::Final) && !self.incomplete(),
+            Some(5) if self.claims.as_ref().is_some_and(|c| STAGE_CLAIMS.iter().all(|k| c.get(*k).is_none())) => true,
+            Some(4 | 5) => self.stage() == Some(VerdictStage::Final) && !self.incomplete(),
             Some(_) => true,
             None => false,
         }
@@ -377,7 +432,7 @@ impl BrowserReport {
     }
 
     /// The per-session state to persist after this token, or `None` when it
-    /// changes nothing (not valid, or not a v=4 token).
+    /// changes nothing (not valid, or no early-verdict claims).
     pub fn next_revisions(&self, prior: Option<SessionRevisions>) -> Option<SessionRevisions> {
         if !self.is_valid() {
             return None;
@@ -517,7 +572,7 @@ fn verify_jws<'k>(token: &str, keys: &'k [Jwk]) -> Result<(u8, Value, &'k Jwk), 
         .iter()
         .find(|(t, _)| *t == typ)
         .map(|(_, v)| *v)
-        .ok_or_else(|| format!("typ {typ:?} is not octet-browser-verdict+jwt;v=1|2|3|4"))?;
+        .ok_or_else(|| format!("typ {typ:?} is not octet-browser-verdict+jwt;v=1|2|3|4|5"))?;
     let kid = header.get("kid").and_then(Value::as_str).ok_or("header has no kid")?;
     let alg = header.get("alg").and_then(Value::as_str).ok_or("header has no alg")?;
     let key = find_key(keys, kid, VERDICT_PURPOSE)?;
@@ -592,12 +647,12 @@ fn int(v: &Value, f: &str) -> Option<i64> {
 }
 
 /// Verify a browser verdict token and its chain. See the module docs. Stateless:
-/// see [`verify_browser_verdict_with`] for a v=4 session's revisions.
+/// see [`verify_browser_verdict_with`] for a v=4 or v=5 session's revisions.
 pub fn verify_browser_verdict(inp: &BrowserVerdictInputs) -> BrowserReport {
     verify_browser_verdict_with(inp, &BrowserVerdictOptions::default())
 }
 
-/// [`verify_browser_verdict`], with the session state a v=4 token's `revision`
+/// [`verify_browser_verdict`], with the session state a v=4 or v=5 token's `revision`
 /// is checked against.
 pub fn verify_browser_verdict_with(inp: &BrowserVerdictInputs, opts: &BrowserVerdictOptions) -> BrowserReport {
     use BrowserStatus::*;
@@ -692,9 +747,13 @@ pub fn verify_browser_verdict_with(inp: &BrowserVerdictInputs, opts: &BrowserVer
             _ => r.add("chain-root", Failed, "a v=3 token must carry chain and chain_root"),
         }
     }
-    // 2b. The v=4 early-verdict profile: stage, revision, incomplete.
+    // 2b. The early-verdict profile (v=4, optional in v=5): stage, revision, incomplete.
     if let Some((status, detail)) = verdict_stage(version, &claims, opts.prior) {
         r.add("verdict-stage", status, detail);
+    }
+    // 2c. The device's position (v=5 only).
+    if let Some((status, detail)) = verdict_location(version, &claims) {
+        r.add("verdict-location", status, detail);
     }
 
     let chain = chain.filter(|_| chain_ok);
@@ -769,25 +828,29 @@ pub fn verify_browser_verdict_with(inp: &BrowserVerdictInputs, opts: &BrowserVer
     r
 }
 
-/// The `verdict-stage` check. `None` for a v=1–v=3 token without the v=4
-/// claims, so those reports are unchanged.
+/// The `verdict-stage` check. `None` for a v=1–v=3 token, or a v=5 token,
+/// without the early-verdict claims, so those reports are unchanged.
 fn verdict_stage(version: u8, claims: &Value, prior: Option<SessionRevisions>) -> Option<(BrowserStatus, String)> {
     use BrowserStatus::*;
+    let found: Vec<&str> = STAGE_CLAIMS.into_iter().filter(|c| claims.get(*c).is_some()).collect();
     if version < 4 {
-        let found: Vec<&str> = STAGE_CLAIMS.into_iter().filter(|c| claims.get(*c).is_some()).collect();
         return (!found.is_empty())
-            .then(|| (Failed, format!("a v={version} token never carries {}; only v=4 does", found.join(", "))));
+            .then(|| (Failed, format!("a v={version} token never carries {}; only v=4 and v=5 do", found.join(", "))));
+    }
+    // v=5 carries the early-verdict claims only when the licence is on the early verdict too.
+    if version == 5 && found.is_empty() {
+        return None;
     }
     let fail = |e: String| Some((Failed, e));
     let stage = match claims.get("stage").and_then(Value::as_str) {
         Some("provisional") => VerdictStage::Provisional,
         Some("final") => VerdictStage::Final,
         Some(other) => return fail(format!("stage {other:?} is not \"provisional\" or \"final\"")),
-        None => return fail("a v=4 token must carry stage".into()),
+        None => return fail(format!("a v={version} token with the early verdict must carry stage")),
     };
     let Some(rev) = claims.get("revision").and_then(Value::as_u64).filter(|r| *r >= 1) else {
         return fail(match claims.get("revision") {
-            None => "a v=4 token must carry revision".into(),
+            None => format!("a v={version} token with the early verdict must carry revision"),
             Some(v) => format!("revision {v} is not an integer of 1 or more"),
         });
     };
@@ -838,6 +901,71 @@ fn verdict_stage(version: u8, claims: &Value, prior: Option<SessionRevisions>) -
         (VerdictStage::Provisional, _) => (Warning, format!(
             "provisional, revision {rev}: judged on layer 1 alone; fine to show a page, not a pass for a gated action")),
     })
+}
+
+/// The `verdict-location` check. `None` for a v=1–v=4 token without
+/// `location`, so those reports are unchanged.
+fn verdict_location(version: u8, claims: &Value) -> Option<(BrowserStatus, String)> {
+    use BrowserStatus::*;
+    let loc = claims.get("location");
+    if version != 5 {
+        return loc.map(|_| (Failed, format!("a v={version} token never carries location; only v=5 does")));
+    }
+    let Some(loc) = loc else {
+        return Some((NotChecked, "no location: the browser gave no position".into()));
+    };
+    let loc = match parse_location(loc) {
+        Ok(l) => l,
+        Err(e) => return Some((Failed, e)),
+    };
+    let provisional = claims.get("stage").and_then(Value::as_str) == Some("provisional");
+    let at = |l: &VerdictLocation| {
+        format!("lat {} lon {}, accuracy {} m", l.lat.unwrap_or_default(), l.lon.unwrap_or_default(), l.accuracy_m.unwrap_or_default())
+    };
+    Some(match loc.check {
+        LocationCheck::Pending if !provisional => {
+            (Failed, "check \"pending\" is only allowed on a provisional token".into())
+        }
+        LocationCheck::Clean => (Verified, format!("{}, check clean: octet's location checks found nothing against it", at(&loc))),
+        LocationCheck::Unchecked => (Warning,
+            "check unchecked: the collector sent no location API facts, so octet could not check the position and the token carries no coordinates".into()),
+        LocationCheck::Pending => (Warning,
+            "check pending: a provisional answer, before the rest of the read, so the token carries no coordinates; the final verdict has the full check".into()),
+        LocationCheck::Flagged => (Warning, "check flagged: octet does not trust the position, so the token carries no coordinates".into()),
+    })
+}
+
+/// A `location` object's shape. `check` is required; `lat`, `lon` and
+/// `accuracyM` are all present with `clean` and all absent otherwise, as
+/// octet issues them.
+fn parse_location(v: &Value) -> Result<VerdictLocation, String> {
+    let Some(o) = v.as_object() else { return Err(format!("location is {v}, not an object")) };
+    let check = match o.get("check").map(|c| (c, c.as_str())) {
+        Some((_, Some("clean"))) => LocationCheck::Clean,
+        Some((_, Some("flagged"))) => LocationCheck::Flagged,
+        Some((_, Some("unchecked"))) => LocationCheck::Unchecked,
+        Some((_, Some("pending"))) => LocationCheck::Pending,
+        Some((c, _)) => return Err(format!("location check {c} is not \"clean\", \"flagged\", \"unchecked\" or \"pending\"")),
+        None => return Err("location must carry check".into()),
+    };
+    let present: Vec<&str> = ["lat", "lon", "accuracyM"].into_iter().filter(|k| o.contains_key(*k)).collect();
+    if check != LocationCheck::Clean {
+        if !present.is_empty() {
+            return Err(format!("a {} location carries no coordinates, but this one has {}", check.as_str(), present.join(", ")));
+        }
+        return Ok(VerdictLocation { lat: None, lon: None, accuracy_m: None, check });
+    }
+    if present.len() != 3 {
+        return Err("a clean location must carry lat, lon and accuracyM".into());
+    }
+    let degrees = |k: &str, max: f64| {
+        let x = &o[k];
+        x.as_f64().filter(|d| d.is_finite() && d.abs() <= max).ok_or_else(|| format!("location {k} {x} is not a number in [-{max}, {max}]"))
+    };
+    let (lat, lon) = (degrees("lat", 90.0)?, degrees("lon", 180.0)?);
+    let acc = &o["accuracyM"];
+    let accuracy_m = acc.as_u64().filter(|a| *a >= 1).ok_or_else(|| format!("location accuracyM {acc} is not an integer of 1 or more"))?;
+    Ok(VerdictLocation { lat: Some(lat), lon: Some(lon), accuracy_m: Some(accuracy_m), check })
 }
 
 fn session_link(

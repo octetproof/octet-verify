@@ -245,6 +245,50 @@ fn the_size_9_head_extends_the_heads_before_it() {
     assert!(check_consistency(&kept8, &cp9, Some(&c79)).is_err(), "the 7 -> 9 proof does not start at 8");
 }
 
+// Size 10 (`tlog-prod/size10/`): release v1.11.0, logged as leaf 9.
+
+fn size10(rel: &str) -> String {
+    pack(&format!("size10/{rel}"))
+}
+
+/// The witness cosigned the size-10 checkpoint at 2026-12-07T10:42:27Z.
+const SIZE10_COSIGNED: u64 = 1_796_640_147;
+
+#[test]
+fn v1_11_0_is_in_the_size_10_head() {
+    let policy = CheckpointPolicy { now_unix: Some(SIZE10_COSIGNED), ..seq4_policy() };
+    let cp = verify_checkpoint(&size10("checkpoint"), &policy).unwrap();
+    assert_eq!((cp.head.size, cp.head.root_b64().as_str()), (10, "SOGLPum6wevdBuyyYlmakKN4zYauezLPEzHWQ2FNCts="));
+    assert_eq!(cp.cosigned, vec![("witness.octetproof.com/octet-verify".to_string(), SIZE10_COSIGNED)]);
+
+    let b = parse_bundle(&size10("inclusion-leaf-9.json")).unwrap();
+    assert_eq!(b.checkpoint, size10("checkpoint"));
+    let v = verify_bundle(&b, &policy).unwrap();
+    assert_eq!((v.index, v.checkpoint.head.size), (9, 10));
+    match &v.entry {
+        Entry::Release { tag, commit, files } => {
+            assert_eq!((tag.as_str(), commit.as_str()), ("v1.11.0", "65927797e69f75a7bfc0853a89d3877c0478354a"));
+            // Digests of the public release assets.
+            assert_eq!(files["octet-collector.js"], "bcd5c34add22ef95c142fb7673602387ea7b4c1373ca3c3c78c338c25f23ebdb");
+            assert_eq!(files["SHA256SUMS"], "962f27d96910e80e668dddd56bb525470e7599b2696f8f52a093dc486244b34a");
+        }
+        e => panic!("leaf 9 is {}", e.kind()),
+    }
+}
+
+#[test]
+fn the_size_10_head_extends_size_9() {
+    let cp9 = verify_checkpoint(&seq4("checkpoint-size9"), &seq4_policy()).unwrap().head;
+    let policy = CheckpointPolicy { now_unix: Some(SIZE10_COSIGNED), ..seq4_policy() };
+    let cp10 = verify_checkpoint(&size10("checkpoint"), &policy).unwrap().head;
+    let c = parse_consistency(&size10("consistency-9-10.json")).unwrap();
+    assert_eq!((c.first, c.second, c.first_root, c.second_root), (9, 10, cp9.root, cp10.root));
+    check_consistency(&cp9, &cp10, Some(&c)).unwrap();
+    assert!(check_consistency(&cp9, &cp10, None).unwrap_err().contains("is needed"));
+    let c79 = parse_consistency(&seq4("7-9.json")).unwrap();
+    assert!(check_consistency(&cp9, &cp10, Some(&c79)).is_err(), "the 7 -> 9 proof does not reach 10");
+}
+
 // A log and witnesses with throwaway keys.
 
 const ORIGIN: &str = "example.test/log";

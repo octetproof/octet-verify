@@ -47,3 +47,20 @@ and copied unchanged (`SHA256SUMS` lists them). The pack above stays at size 7.
 | `checkpoint-size9` | the size-9 checkpoint as served, with the log's signature and the witness's cosignature |
 | `inclusion-leaf-7-v1.10.0.json`, `inclusion-leaf-8-seq4.json` | the proof bundles for leaves 7 and 8 against `checkpoint-size9` |
 | `7-9.json`, `8-9.json` | consistency proofs from sizes 7 and 8 to 9 |
+
+## `size10/`: size 10
+
+Sent by the log's maintainers on 8 Dec 2026, after release v1.11.0 was logged, and
+copied unchanged (`SHA256SUMS` lists them). The checkpoint is byte-identical to the
+one the log served that day.
+
+| | |
+|---|---|
+| Signed head | size 10, root `SOGLPum6wevdBuyyYlmakKN4zYauezLPEzHWQ2FNCts=`, cosigned by the witness 2026-12-07T10:42:27Z |
+| Leaf 9 | release v1.11.0, commit `65927797…`; its file digests match the public release assets (except `server`, which is not a release asset) |
+
+| File | What |
+|---|---|
+| `checkpoint` | the size-10 checkpoint as served, with the log's signature and the witness's cosignature |
+| `inclusion-leaf-9.json` | the proof bundle for leaf 9 against `checkpoint` |
+| `consistency-9-10.json` | the consistency proof from size 9 (`seq4/checkpoint-size9`) to 10 |

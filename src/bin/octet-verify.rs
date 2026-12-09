@@ -2131,7 +2131,7 @@ fn browser_dispatch(argv: &[String]) -> ExitCode {
 mod browser_cli {
     use octet_verify::browser::{
         parse_jwks, parse_roots, verify_browser_verdict_with, BrowserReport, BrowserVerdictInputs,
-        BrowserVerdictOptions, SessionRevisions, VerdictStage, CHALLENGE_JWKS_URL, MANIFEST_URL, PINNED_ROOTS_JSON,
+        BrowserVerdictOptions, LocationCheck, SessionRevisions, VerdictStage, CHALLENGE_JWKS_URL, MANIFEST_URL, PINNED_ROOTS_JSON,
         VERDICT_JWKS_ARCHIVE_URL, VERDICT_JWKS_URL,
     };
     use std::process::ExitCode;
@@ -2171,20 +2171,23 @@ OPTIONS:
                                Remember the highest manifest seq seen; a lower one
                                is a rollback and FAILS.
     --min-manifest-seq <n>     Refuse a manifest with seq below n.
-    --accept-provisional       Accept a v=4 provisional or incomplete-final verdict
-                               as a pass. By default only a final one passes (exit 3
-                               otherwise): a provisional verdict is judged on layer 1
-                               alone, fine for showing a page, not for a gated action.
-    --revision-store <file>    Remember, per sessionRef, the highest v=4 revision and
-                               the final one accepted; a lower revision, or a second
-                               final, FAILS. Updated only after a valid token.
+    --accept-provisional       Accept a v=4 or v=5 provisional or incomplete-final
+                               verdict as a pass. By default only a final one passes
+                               (exit 3 otherwise): a provisional verdict is judged on
+                               layer 1 alone, fine for showing a page, not for a
+                               gated action.
+    --revision-store <file>    Remember, per sessionRef, the highest v=4 or v=5
+                               revision and the final one accepted; a lower revision,
+                               or a second final, FAILS. Updated only after a valid
+                               token.
     --now <unix-seconds>       Verification time for the expiry reports (default: now).
     --json                     Machine-readable output.
 
 A URL needs a build with the `net` feature; a JWKS file always works offline.
 
 Exit codes: 0 verified (no check failed), 1 a check failed, 2 usage/IO error,
-3 a valid v=4 provisional or incomplete-final verdict without --accept-provisional.
+3 a valid v=4 or v=5 provisional or incomplete-final verdict without
+--accept-provisional.
 ";
 
     fn read_arg(v: &str) -> Result<String, String> {
@@ -2400,6 +2403,17 @@ Exit codes: 0 verified (no check failed), 1 a check failed, 2 usage/IO error,
         if let (Some(stage), Some(rev)) = (stage_name(r), r.revision()) {
             println!("  stage={stage} revision={rev}{}", if r.incomplete() { " incomplete" } else { "" });
         }
+        if let Some(l) = r.location() {
+            match (l.lat, l.lon, l.accuracy_m) {
+                (Some(lat), Some(lon), Some(acc)) => {
+                    println!("  location (signed): lat={lat} lon={lon} accuracyM={acc} check={}", l.check.as_str())
+                }
+                _ => println!("  location (signed): check={}  (no coordinates)", l.check.as_str()),
+            }
+            if l.check == LocationCheck::Pending {
+                println!("    the full location check comes with the final verdict");
+            }
+        }
         if let Some(m) = r.client_net_match() {
             println!("  clientNetMatch (signed): {m}{}", if m { "" } else { "  (report came from a different network than the partner saw)" });
         }
@@ -2424,7 +2438,10 @@ Exit codes: 0 verified (no check failed), 1 a check failed, 2 usage/IO error,
             "version": r.version,
             "stage": stage_name(r),
             "revision": r.revision(),
-            "incomplete": r.version.filter(|v| *v == 4).map(|_| r.incomplete()),
+            "incomplete": (r.version == Some(4) || r.stage().is_some()).then(|| r.incomplete()),
+            "location": r.location().map(|l| serde_json::json!({
+                "lat": l.lat, "lon": l.lon, "accuracyM": l.accuracy_m, "check": l.check.as_str(),
+            })),
             "lid": r.lid,
             "manifest_seq": r.manifest_seq,
             "client_net_match": r.client_net_match(),
