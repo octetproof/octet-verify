@@ -306,6 +306,23 @@ Each `FAIL` names exactly what broke. A signature failure like the above is what
 you'd see if the proof bytes were altered after signing — the signatures no
 longer match the content.
 
+### Refusing an algorithm or an old binding
+
+Nothing needs to change today. When an algorithm has to be retired, refuse it
+without waiting for a release:
+
+```bash
+octet-verify <proof.bin> --deny-alg rsa-pkcs1v15-sha256,rsa-pkcs1v15-sha384
+octet-verify <proof.bin> --min-binding-version 4
+```
+
+An `algorithm-policy` line FAILs when the proof was verified with a refused
+algorithm, and `binding-version` FAILs when its semantic binding is older than
+the minimum. Without these flags neither line appears. Denying the RSA names
+also refuses Android devices whose chain runs through Google's RSA root, which
+is most older devices. Details and the full list of names in
+[`VERIFICATION-SPEC.md`](VERIFICATION-SPEC.md) §4.2.
+
 ### Supplying the hardware key
 
 iOS proofs may not carry a certificate chain. If you see

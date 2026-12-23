@@ -39,6 +39,7 @@ pub mod keys;
 pub mod replay;
 pub mod s2;
 pub mod session;
+pub mod sigalg;
 pub mod uncertainty;
 pub mod verify;
 #[cfg(feature = "browser")]

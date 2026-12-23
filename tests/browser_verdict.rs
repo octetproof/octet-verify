@@ -1267,6 +1267,12 @@ fn v4_cli_exit_codes_and_revision_store() {
     assert!(out.contains("INCONCLUSIVE") && out.contains("stage=provisional revision=1"), "{out}");
     assert_eq!(run(prov(), &["--accept-provisional"]).0, Some(0));
     assert_eq!(run(fin(), &[]).0, Some(0));
+    // An EdDSA verdict under an algorithm policy.
+    assert_eq!(run(fin(), &["--deny-alg", "ecdsa-p256-sha256"]).0, Some(0));
+    let (code, out) = run(fin(), &["--deny-alg", "ed25519"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("algorithm-policy") && out.contains("ed25519"), "{out}");
+    assert_eq!(run(fin(), &["--deny-alg", "eddsa"]).0, Some(2), "unknown name");
     let (code, out) = run(v4_claims("provisional", json!(1), 2, 0.7), &[]);
     assert_eq!(code, Some(1), "{out}");
 

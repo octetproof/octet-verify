@@ -795,6 +795,10 @@ pub fn attestation_root_check_window(
 ///   proof whose `app-attest` PASSed (iOS attests no boot state).
 /// - `revocation`: with `revocations`, FAIL when any certificate in the chain is
 ///   listed, else PASS; NOT-CHECKED with no list or no verified Android chain.
+///
+/// It also records on `report` the signature algorithms of the verified
+/// attestation (each link of the Android chain, or App Attest's fixed set once
+/// `app-attest` PASSed), for [`crate::verify::crypto_policy_checks`].
 pub fn push_root_of_trust_checks(
     report: &mut Report,
     proof: &LocationProof,
@@ -818,6 +822,7 @@ pub fn push_root_of_trust_checks(
                 None => (now_ms / 1000).max(0) as u64,
             };
             let challenge = android_keygen_challenge();
+            report.record_algorithms(&chain_signature_algorithms(chain, now_s));
             chain_root_of_trust_checks(chain, Some(&challenge), now_s, require_verified_boot, revocations)
         }
         _ => {
@@ -830,6 +835,9 @@ pub fn push_root_of_trust_checks(
             };
             let ios_attested = ios
                 && report.checks.iter().any(|c| c.name == "app-attest" && c.status == Status::Pass);
+            if ios_attested {
+                report.record_algorithms(&to_sigalgs(octet_attest_verify::appattest::APP_ATTEST_ALGORITHMS));
+            }
             let rot = if require_verified_boot && !ios_attested {
                 rot_check(Status::Fail, format!("verified boot is required: {why}"))
             } else if ios_attested {
@@ -846,6 +854,31 @@ pub fn push_root_of_trust_checks(
     };
     report.checks.push(rot);
     report.checks.push(rev);
+}
+
+/// The algorithm of each signature in an Android key-attestation chain, leaf
+/// first, up to the pinned Google root; empty when the chain does not verify
+/// at `now_unix_secs`.
+pub fn chain_signature_algorithms(chain: &[Vec<u8>], now_unix_secs: u64) -> Vec<crate::sigalg::SigAlg> {
+    let r = verify_key_attestation_report(
+        chain,
+        now_unix_secs,
+        &KeyAttestOptions {
+            expected_challenge: None,
+            expected_apps: &[],
+            revoked_serials: &[],
+            require_verified_boot: false,
+            allow_software: false,
+        },
+    );
+    r.details.map(|d| to_sigalgs(&d.signature_algorithms)).unwrap_or_default()
+}
+
+/// The attestation crate's algorithms under this crate's names. The two lists
+/// are identical for the pinned attestation crate: `sigalg`'s parity test
+/// fails the build's tests otherwise, so no name is dropped here.
+fn to_sigalgs(algs: &[octet_attest_verify::sigalg::SigAlg]) -> Vec<crate::sigalg::SigAlg> {
+    algs.iter().filter_map(|a| a.name().parse().ok()).collect()
 }
 
 /// `root-of-trust` and `revocation` for an Android key-attestation chain alone,

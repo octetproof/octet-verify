@@ -99,6 +99,7 @@ signed value. What your service does with it is up to you.
 | Hardware attestation | Apple App Attest and the Android key-attestation chain, to the vendor roots (`appattest`) |
 | Android device state | verified boot and a locked bootloader, from the attestation chain; revocation against Google's list, when you supply it (`appattest`) |
 | Region assertions | `--expect-region`, `--expect-region-contains`, H3 and S2 cell sets |
+| Crypto policy | optional: refuse signature algorithms (`--deny-alg`) or older semantic bindings (`--min-binding-version`) |
 
 | Reported as `NOT-CHECKED` | Why |
 |---|---|

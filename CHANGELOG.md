@@ -4,6 +4,37 @@ All notable changes to `octet-verify` are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/).
 
+## [1.16.0] - 2026-12-23
+
+An optional crypto policy: refuse signature algorithms or old semantic bindings.
+
+### Added
+- **Crypto policy.** Refuse signature algorithms, or semantic bindings older
+  than a given version, without a new release. Off by default: no new lines
+  appear without the flags.
+  - `--deny-alg <names>` and `--accept-alg <names>` add an `algorithm-policy`
+    check, which FAILs when the proof was verified with a refused algorithm.
+    That covers the device's stage signatures, the transport envelope and, with
+    `appattest`, every link of the Android attestation chain or App Attest's
+    fixed set. The names are `octet-attest-verify`'s: `ecdsa-p256-sha256`,
+    `ecdsa-p256-sha384`, `ecdsa-p384-sha256`, `ecdsa-p384-sha384`,
+    `rsa-pkcs1v15-sha256`, `rsa-pkcs1v15-sha384`, `ed25519`. An unknown name
+    is a usage error.
+  - `--min-binding-version <1-4>` adds `binding-version`, which FAILs when the
+    proof's semantic binding is older, or none matched.
+  - `browser-verdict` and `tlog` take `--accept-alg` and `--deny-alg` too.
+  - Library: `sigalg::{SigAlg, AlgPolicy, CryptoPolicy}`,
+    `verify::crypto_policy_checks`, `Report::signature_algorithms`,
+    `Report::binding_version`, `Report::record_algorithms`,
+    `BrowserReport::signature_algorithms`, and
+    `appattest_layer::chain_signature_algorithms`.
+
+### Changed
+- `octet-attest-verify` 2.9.0 (was 2.8.0), which reports the algorithms of a
+  verified chain.
+- `BrowserReport` has a private field, so it can no longer be built with a
+  struct literal outside this crate. Nothing in the public API builds one.
+
 ## [1.15.0] - 2026-12-22
 
 Android boot state and revocation checks, and `octet-attest-verify` 2.8.0, which

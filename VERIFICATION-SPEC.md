@@ -675,6 +675,41 @@ detail line says so. Android
 `attestation-root` chains are date-checked: at the current time by default, at
 `--at`, or at both bounds of `--window`.
 
+### 4.2 Crypto policy (`--accept-alg`, `--deny-alg`, `--min-binding-version`)
+
+A verifier can refuse signature algorithms, and semantic bindings older than a
+given version, without a new release. Off by default: with no policy there are
+no extra lines and every result is as described above.
+
+- **Algorithm names.** `ecdsa-p256-sha256`, `ecdsa-p256-sha384`,
+  `ecdsa-p384-sha256`, `ecdsa-p384-sha384`, `rsa-pkcs1v15-sha256`,
+  `rsa-pkcs1v15-sha384`, `ed25519`. They are the same names
+  `octet-attest-verify` uses, in its `[algorithms]` config section too. An
+  unknown name is a usage error (exit 2).
+- **What counts as used.** Only signatures that verified:
+  - the device's stage signatures (`ecdsa-p256-sha256`, `stage-signatures` PASS);
+  - the transport envelope (`ed25519`, `ed25519-transport` PASS);
+  - with `appattest`, every link of a verified Android chain, from the leaf up to
+    the Google root, or App Attest's fixed set (`ecdsa-p384-sha384`,
+    `ecdsa-p384-sha256`, `ecdsa-p256-sha256`) once `app-attest` PASSed.
+- **`algorithm-policy`.** `--deny-alg <names>` refuses those algorithms;
+  `--accept-alg <names>` accepts only those (both comma-separated and
+  repeatable; a denied name is refused even when accepted). FAIL names the first
+  refused algorithm the proof was verified with; PASS lists the algorithms used.
+  Google's RSA root is the only RSA anchor, so denying the RSA names refuses
+  every chain through it, which today includes most older Android devices.
+- **`binding-version`.** `--min-binding-version <1-4>`: FAIL when the proof's
+  `semanticFields` stage matched an older `octet-semantic-binding` version, or
+  no version (a tampered field, or no stage); else PASS. Repeated, the highest
+  minimum applies.
+- **Library.** `Report::signature_algorithms()`, `Report::binding_version()` and
+  `verify::crypto_policy_checks(&report, &CryptoPolicy)`, called after every
+  layer has run; `BrowserReport::signature_algorithms()` for browser verdicts.
+- `browser-verdict` and `tlog` take `--accept-alg` and `--deny-alg` too: the
+  verdict JWS (EdDSA = `ed25519`, ES256 = `ecdsa-p256-sha256`), the root manifest
+  (`ecdsa-p256-sha256`), the session link and the log's notes and cosignatures
+  (`ed25519`).
+
 ---
 
 ## 5. Out of scope / conditional (reported as NOT-CHECKED)

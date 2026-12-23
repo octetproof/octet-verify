@@ -191,6 +191,20 @@ OPTIONS:
                                feature; a list that can't be read or parsed is an
                                error (exit 2), never an empty list. Loaded once
                                per run.
+    --deny-alg <names>         Refuse these signature algorithms (comma-separated,
+                               repeatable): algorithm-policy FAILs when the proof
+                               was verified with one, attestation chain links
+                               included. Names: ecdsa-p256-sha256,
+                               ecdsa-p256-sha384, ecdsa-p384-sha256,
+                               ecdsa-p384-sha384, rsa-pkcs1v15-sha256,
+                               rsa-pkcs1v15-sha384, ed25519.
+    --accept-alg <names>       Accept only these signature algorithms. A denied
+                               name stays refused.
+    --min-binding-version <1-4>
+                               Refuse a proof whose semantic binding is older than
+                               octet-semantic-binding-v<n>, or that has none
+                               (binding-version FAILs). Without these three flags
+                               neither line appears.
     --app-attest-config <file> Verify the proof's Apple App Attest evidence
                                offline against the expected app identity in this
                                TOML config ([app_attest] team_id / bundle_id /
@@ -304,6 +318,7 @@ BACKEND FETCH MODE (subcommands; requires a build with --features net):
     --require-session-binding, --require-schema-v2, --require-attestation,
     --allow-unbound-app-attest, --require-verdict, --require-private-claims,
     --require-verified-boot, --android-status,
+    --accept-alg, --deny-alg, --min-binding-version,
     --max-age-seconds, --at, --window,
     --json, --app-attest-config, --app-attest-enrolment-bundle, --app-attest-window,
     --android-app-identity, --skip-hardware-attestation,

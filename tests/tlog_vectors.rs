@@ -447,6 +447,15 @@ fn the_cli_checks_a_bundle_and_moves_the_kept_head_forward() {
     // The same, with the witness and quorum left to their defaults.
     assert_eq!(run(&[&leaf8, "--manifest", &seq4, "--artifact", &seq4, "--now", &now, "--state", st]), Some(0));
     assert_eq!(run(&[&leaf8, "--manifest", &seq4, "--artifact", &seq1]), Some(1), "leaf 8 is not seq 1");
+
+    // The algorithm policy: the log signs with Ed25519, the manifest with ES256.
+    assert_eq!(run(&[&leaf4, "--deny-alg", "rsa-pkcs1v15-sha256"]), Some(0));
+    assert_eq!(run(&[&leaf4, "--deny-alg", "ed25519"]), Some(1));
+    assert_eq!(run(&[&leaf4, "--accept-alg", "ecdsa-p256-sha256"]), Some(1), "not on the accept list");
+    let manifest_key = [leaf8.as_str(), "--manifest", &seq4, "--artifact", &seq4, "--now", &now];
+    assert_eq!(run(&[&manifest_key[..], &["--deny-alg", "ecdsa-p256-sha256"]].concat()), Some(1), "the manifest is ES256");
+    assert_eq!(run(&[&manifest_key[..], &["--accept-alg", "ed25519,ecdsa-p256-sha256"]].concat()), Some(0));
+    assert_eq!(run(&[&leaf4, "--deny-alg", "ed448"]), Some(2), "unknown name");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

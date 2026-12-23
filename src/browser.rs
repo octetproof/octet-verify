@@ -356,9 +356,29 @@ pub struct BrowserReport {
     pub lid: Option<String>,
     /// The `seq` of the manifest, when it verified (persist the highest seen).
     pub manifest_seq: Option<u64>,
+    /// The verdict JWS's algorithm, when it verified.
+    verdict_alg: Option<crate::sigalg::SigAlg>,
 }
 
 impl BrowserReport {
+    /// The signature algorithms this check verified: the verdict JWS's (EdDSA
+    /// is `ed25519`, ES256 is `ecdsa-p256-sha256`), the root manifest's (ES256)
+    /// and the session link's (PASETO v4.public, Ed25519). Apply an
+    /// [`AlgPolicy`](crate::sigalg::AlgPolicy) with
+    /// [`AlgPolicy::first_refused`](crate::sigalg::AlgPolicy::first_refused).
+    pub fn signature_algorithms(&self) -> Vec<crate::sigalg::SigAlg> {
+        use crate::sigalg::SigAlg;
+        let mut all = std::collections::BTreeSet::new();
+        all.extend(self.verdict_alg);
+        if self.status("root-manifest") == Some(BrowserStatus::Verified) {
+            all.insert(SigAlg::EcdsaP256Sha256);
+        }
+        if self.status("session-link") == Some(BrowserStatus::Verified) {
+            all.insert(SigAlg::Ed25519);
+        }
+        all.into_iter().collect()
+    }
+
     /// No check failed AND the verdict signature verified.
     pub fn is_valid(&self) -> bool {
         self.checks.iter().all(|c| c.status != BrowserStatus::Failed)
@@ -656,7 +676,7 @@ pub fn verify_browser_verdict(inp: &BrowserVerdictInputs) -> BrowserReport {
 /// is checked against.
 pub fn verify_browser_verdict_with(inp: &BrowserVerdictInputs, opts: &BrowserVerdictOptions) -> BrowserReport {
     use BrowserStatus::*;
-    let mut r = BrowserReport { checks: Vec::new(), claims: None, version: None, lid: None, manifest_seq: None };
+    let mut r = BrowserReport { checks: Vec::new(), claims: None, version: None, lid: None, manifest_seq: None, verdict_alg: None };
 
     // 1. Verdict JWS: typ, alg/key match, signature, iss.
     let (version, claims, key) = match verify_jws(inp.verdict_token, inp.verdict_keys) {
@@ -671,6 +691,11 @@ pub fn verify_browser_verdict_with(inp: &BrowserVerdictInputs, opts: &BrowserVer
         }
     };
     r.version = Some(version);
+    r.verdict_alg = match pub_key(key) {
+        Ok(PubKey::Ed25519(_)) => Some(crate::sigalg::SigAlg::Ed25519),
+        Ok(PubKey::P256(_)) => Some(crate::sigalg::SigAlg::EcdsaP256Sha256),
+        Err(_) => None,
+    };
     r.add("verdict-jws", Verified, format!("typ v={version}, {} signature under key {:?}, iss {VERDICT_ISS}",
         key.alg.as_deref().unwrap_or(if key.kty == "EC" { "ES256" } else { "EdDSA" }), key.kid));
     let iat = int(&claims, "iat");

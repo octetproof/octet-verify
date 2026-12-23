@@ -165,6 +165,12 @@ pub struct Report {
     /// The proof's readable caller manifest (field 19), set only when the
     /// `caller-manifest` check passed. Read via [`Report::caller_manifest`].
     caller_manifest: Option<crate::navigate::CallerManifest>,
+    /// The `octet-semantic-binding` version whose preimage matched the signed
+    /// `semanticFields` stage (1-4). Read via [`Report::binding_version`].
+    binding_version: Option<u8>,
+    /// Signature algorithms a layer recorded beyond the core checks (an
+    /// attestation chain's links). Read via [`Report::signature_algorithms`].
+    recorded_algorithms: std::collections::BTreeSet<crate::sigalg::SigAlg>,
 }
 
 impl Report {
@@ -178,7 +184,41 @@ impl Report {
             claim_privacy: None,
             spoofing_verdict: None,
             caller_manifest: None,
+            binding_version: None,
+            recorded_algorithms: Default::default(),
         }
+    }
+
+    /// The `octet-semantic-binding` version (1-4) whose preimage matched the
+    /// signed `semanticFields` stage, even when a later rule on that version
+    /// failed `semantic-binding`. `None` when the proof has no such stage or no
+    /// version matched.
+    pub fn binding_version(&self) -> Option<u8> {
+        self.binding_version
+    }
+
+    /// The signature algorithms this verification checked and found valid:
+    /// ECDSA P-256 for the device's stage signatures (`stage-signatures` PASS),
+    /// Ed25519 for the transport envelope (`ed25519-transport` PASS), plus what
+    /// a layer recorded, such as each link of a verified attestation chain.
+    pub fn signature_algorithms(&self) -> Vec<crate::sigalg::SigAlg> {
+        use crate::sigalg::SigAlg;
+        let passed = |name: &str| self.checks.iter().any(|c| c.name == name && c.status == Status::Pass);
+        let mut all = self.recorded_algorithms.clone();
+        if passed("stage-signatures") {
+            all.insert(SigAlg::EcdsaP256Sha256);
+        }
+        if passed("ed25519-transport") {
+            all.insert(SigAlg::Ed25519);
+        }
+        all.into_iter().collect()
+    }
+
+    /// Record signature algorithms a layer verified on this proof's behalf
+    /// (for example the links of an attestation chain), so
+    /// [`crypto_policy_checks`] sees them.
+    pub fn record_algorithms(&mut self, algs: &[crate::sigalg::SigAlg]) {
+        self.recorded_algorithms.extend(algs.iter().copied());
     }
 
     /// The proof's readable caller manifest (`LocationProof` field 19): the
@@ -909,6 +949,61 @@ pub fn require_attestation_check(report: &Report) -> Check {
     }
 }
 
+/// The lines a [`CryptoPolicy`](crate::sigalg::CryptoPolicy) adds to a finished
+/// report. Call it last, after every layer that verifies signatures has run
+/// (the attestation layer records its chain's algorithms on the report).
+/// A default policy adds nothing, so output is unchanged unless a policy is set.
+///
+/// - `algorithm-policy` (when an algorithm policy is set): FAIL naming the
+///   first algorithm the proof was verified with that the policy refuses, else
+///   PASS listing them.
+/// - `binding-version` (when a minimum is set): FAIL when the proof's semantic
+///   binding is older than the minimum, or none matched; else PASS.
+pub fn crypto_policy_checks(report: &Report, policy: &crate::sigalg::CryptoPolicy) -> Vec<Check> {
+    let mut out = Vec::new();
+    if !policy.algorithms.is_default() {
+        let used = report.signature_algorithms();
+        let names = || used.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ");
+        out.push(match policy.algorithms.first_refused(&used) {
+            Some(a) => Check {
+                name: "algorithm-policy",
+                status: Status::Fail,
+                detail: format!("verified with {a}, which the algorithm policy refuses (used: {})", names()),
+            },
+            None if used.is_empty() => Check {
+                name: "algorithm-policy",
+                status: Status::Pass,
+                detail: "no signature was verified, so no algorithm was refused".into(),
+            },
+            None => Check {
+                name: "algorithm-policy",
+                status: Status::Pass,
+                detail: format!("every algorithm used is accepted ({})", names()),
+            },
+        });
+    }
+    if let Some(min) = policy.min_binding_version {
+        out.push(match report.binding_version() {
+            Some(v) if v >= min => Check {
+                name: "binding-version",
+                status: Status::Pass,
+                detail: format!("bound under octet-semantic-binding-v{v} (minimum v{min})"),
+            },
+            Some(v) => Check {
+                name: "binding-version",
+                status: Status::Fail,
+                detail: format!("bound under octet-semantic-binding-v{v}, older than the minimum v{min}"),
+            },
+            None => Check {
+                name: "binding-version",
+                status: Status::Fail,
+                detail: format!("no semantic binding version matched the signed semanticFields stage (minimum v{min})"),
+            },
+        });
+    }
+    out
+}
+
 /// Verify the Ed25519 transport signature over the exact serialized proof
 /// bytes. This is the one check that binds the *entire* proof to the enrolled
 /// device identity, so it is the strongest authenticity signal v1 offers.
@@ -993,6 +1088,7 @@ impl Report {
             // carries a canonical licence id: an empty or non-canonical one FAILs
             // even though it hashed, so there is no second way to say "none".
             Some(st) if crypto::sha256(&semantic_preimage_v4(proof)).as_slice() == st.data_hash.as_slice() => {
+                self.binding_version = Some(4);
                 if !license_id_canonical(&proof.committed_license_id) {
                     self.add(NAME, Status::Fail,
                         "bound under v4, but committed_license_id is not a canonical lowercase hyphenated UUID (36 bytes)")
@@ -1021,6 +1117,7 @@ impl Report {
             // does and, additionally, the region the verdict answers about. Surfaces
             // the verdict and (when the query is well-formed and answered) Q.
             Some(st) if crypto::sha256(&semantic_preimage_v3(proof)).as_slice() == st.data_hash.as_slice() => {
+                self.binding_version = Some(3);
                 self.location_verdict = signed_verdict(proof.location_verdict);
                 self.add(NAME, Status::Pass,
                     "spoofing_verdict / region (incl. geometry) / level / integrity / commitment / \
@@ -1032,6 +1129,7 @@ impl Report {
             // city/earth geometry AND the inside/outside verdict that v1 omits, so
             // a match here is FULLY bound and surfaces the signed verdict.
             Some(st) if crypto::sha256(&semantic_preimage_v2(proof)).as_slice() == st.data_hash.as_slice() => {
+                self.binding_version = Some(2);
                 // A query_region on a proof that verifies only under v2 was never
                 // signed (v2 has no Q in its preimage) — it was injected after the
                 // fact. FAIL outright rather than silently dropping it, so a
@@ -1055,6 +1153,7 @@ impl Report {
             // country/subdivision (identity IS the region) and the geometric
             // digests ellipse/h3/bbox (every scalar folded) — is fully bound.
             Some(st) if crypto::sha256(&semantic_preimage(proof)).as_slice() == st.data_hash.as_slice() => {
+                self.binding_version = Some(1);
                 if proof.query_region.is_some() {
                     // Same rule as v2: an unsigned query region injected onto a v1
                     // proof must FAIL, not pass unnoticed.

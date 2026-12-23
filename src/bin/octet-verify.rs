@@ -71,6 +71,9 @@ struct Args {
     /// `--android-status <file|https-url>`: Google's key-attestation revocation
     /// list, loaded once while parsing the arguments.
     android_revocations: Option<octet_verify::verify::AndroidRevocations>,
+    /// `--accept-alg`, `--deny-alg`, `--min-binding-version`: refused
+    /// signature algorithms and the oldest accepted semantic binding.
+    crypto_policy: octet_verify::sigalg::CryptoPolicy,
     app_attest_config: Option<String>,
     /// Out-of-band App Attest **enrolment bundle**: recovers the attested key
     /// so an assertion-only iOS proof (one carrying no attestation object — the
@@ -369,7 +372,71 @@ fn run(args: &Args) -> anyhow::Result<Report> {
         report.checks.push(license_match_check(want, &report));
     }
 
+    // Last, once every layer has verified (and recorded) its signatures.
+    let policy_checks = verify_mod::crypto_policy_checks(&report, &args.crypto_policy);
+    report.checks.extend(policy_checks);
+
     Ok(report)
+}
+
+/// The `algorithm-policy` line for the browser-verdict and tlog commands:
+/// `None` for a default policy, so their output is unchanged without one.
+#[cfg(feature = "browser")]
+fn browser_algorithm_policy_check(
+    policy: &octet_verify::sigalg::AlgPolicy,
+    used: &[octet_verify::sigalg::SigAlg],
+) -> Option<octet_verify::browser::BrowserCheck> {
+    use octet_verify::browser::{BrowserCheck, BrowserStatus};
+    if policy.is_default() {
+        return None;
+    }
+    let names = used.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ");
+    let (status, detail) = match policy.first_refused(used) {
+        Some(a) => (BrowserStatus::Failed, format!("verified with {a}, which the algorithm policy refuses (used: {names})")),
+        None if used.is_empty() => (BrowserStatus::NotChecked, "no signature was verified".to_string()),
+        None => (BrowserStatus::Verified, format!("every algorithm used is accepted ({names})")),
+    };
+    Some(BrowserCheck { name: "algorithm-policy", status, detail })
+}
+
+/// `--accept-alg <names>`, `--deny-alg <names>` (comma-separated, repeatable)
+/// and `--min-binding-version <1-4>`, into `policy`. Unknown names, an empty
+/// list and a version outside 1-4 are errors.
+fn apply_crypto_flag(policy: &mut octet_verify::sigalg::CryptoPolicy, flag: &str, value: &str) -> Result<(), String> {
+    use octet_verify::sigalg::SigAlg;
+    let names = || -> Result<Vec<SigAlg>, String> {
+        let algs = value
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(|n| n.parse::<SigAlg>().map_err(|e| format!("{flag}: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        if algs.is_empty() {
+            return Err(format!("{flag} needs at least one algorithm name"));
+        }
+        Ok(algs)
+    };
+    match flag {
+        "--deny-alg" => {
+            for a in names()? {
+                policy.algorithms.deny(a);
+            }
+        }
+        "--accept-alg" => {
+            for a in names()? {
+                policy.algorithms.accept(a);
+            }
+        }
+        "--min-binding-version" => {
+            let v: u8 = value.parse().map_err(|_| format!("{flag} must be 1, 2, 3 or 4"))?;
+            if !(1..=4).contains(&v) {
+                return Err(format!("{flag} must be 1, 2, 3 or 4"));
+            }
+            policy.min_binding_version = Some(policy.min_binding_version.map_or(v, |old| old.max(v)));
+        }
+        _ => unreachable!("only called for the crypto-policy flags"),
+    }
+    Ok(())
 }
 
 /// Run the `caller-metadata` check, or `None` when the proof carries no
@@ -1159,6 +1226,10 @@ fn parse_args() -> Result<Args, String> {
                 let v = need_value(&mut iter, &a)?;
                 args.android_revocations = Some(load_android_status(&v)?);
             }
+            "--accept-alg" | "--deny-alg" | "--min-binding-version" => {
+                let v = need_value(&mut iter, &a)?;
+                apply_crypto_flag(&mut args.crypto_policy, &a, &v)?;
+            }
             "--require-verdict" => {
                 let v = need_value(&mut iter, &a)?;
                 args.require_verdict = Some(parse_required_verdict(&v)?);
@@ -1526,6 +1597,7 @@ mod backend {
         require_private_claims: bool,
         require_verified_boot: bool,
         android_revocations: Option<octet_verify::verify::AndroidRevocations>,
+        crypto_policy: octet_verify::sigalg::CryptoPolicy,
         max_age_s: Option<i64>,
         at_ms: Option<i64>,
         validation_window: Option<ValidationWindow>,
@@ -1805,6 +1877,8 @@ mod backend {
             let c = octet_verify::verify::require_attestation_check(&report);
             report.checks.push(c);
         }
+        let policy_checks = octet_verify::verify::crypto_policy_checks(&report, &args.crypto_policy);
+        report.checks.extend(policy_checks);
         Ok(report)
     }
 
@@ -2022,6 +2096,7 @@ mod backend {
         let mut require_private_claims = false;
         let mut require_verified_boot = false;
         let mut android_revocations = None;
+        let mut crypto_policy = octet_verify::sigalg::CryptoPolicy::default();
         let mut max_age_s = None;
         let mut at_ms = None;
         let mut validation_window = None;
@@ -2073,6 +2148,10 @@ mod backend {
                 "--android-status" => {
                     android_revocations =
                         Some(super::load_android_status(&need(&mut it, a)?).map_err(|e| anyhow!("{e}"))?);
+                }
+                "--accept-alg" | "--deny-alg" | "--min-binding-version" => {
+                    let v = need(&mut it, a)?;
+                    super::apply_crypto_flag(&mut crypto_policy, a, &v).map_err(|e| anyhow!("{e}"))?;
                 }
                 "--require-verdict" => {
                     require_verdict =
@@ -2188,6 +2267,7 @@ mod backend {
             require_private_claims,
             require_verified_boot,
             android_revocations,
+            crypto_policy,
             max_age_s,
             at_ms,
             validation_window,
@@ -2298,6 +2378,11 @@ OPTIONS:
                                revision and the final one accepted; a lower revision,
                                or a second final, FAILS. Updated only after a valid
                                token.
+    --accept-alg <names>       Accept only these signature algorithms (comma-separated,
+                               repeatable), e.g. ed25519,ecdsa-p256-sha256.
+    --deny-alg <names>         Refuse these signature algorithms: an
+                               algorithm-policy check FAILS when the verdict, the
+                               manifest or the session link used one.
     --now <unix-seconds>       Verification time for the expiry reports (default: now).
     --json                     Machine-readable output.
 
@@ -2350,6 +2435,7 @@ Exit codes: 0 verified (no check failed), 1 a check failed, 2 usage/IO error,
         let (mut edge, mut now, mut json) = (None, None, false);
         let (mut roots_file, mut manifest_src, mut seq_store, mut min_seq) = (None, None, None, None::<u64>);
         let (mut accept_provisional, mut revision_store) = (false, None);
+        let mut crypto = octet_verify::sigalg::CryptoPolicy::default();
         let mut it = argv.iter();
         while let Some(a) = it.next() {
             let mut val = || it.next().cloned().ok_or_else(|| format!("{a} needs a value"));
@@ -2363,6 +2449,7 @@ Exit codes: 0 verified (no check failed), 1 a check failed, 2 usage/IO error,
                 "--challenge" => challenge = Some(read_arg(&val()?)?),
                 "--challenge-jwks" => challenge_jwks = Some(val()?),
                 "--edge-log" => edge = Some(read_arg(&val()?)?),
+                "--accept-alg" | "--deny-alg" => super::apply_crypto_flag(&mut crypto, a, &val()?)?,
                 "--now" => now = Some(val()?.parse::<i64>().map_err(|e| format!("bad --now: {e}"))?),
                 "--json" => json = true,
                 "--roots" => roots_file = Some(val()?),
@@ -2425,7 +2512,7 @@ Exit codes: 0 verified (no check failed), 1 a check failed, 2 usage/IO error,
         };
         let session_ref = unverified_session_ref(&token);
         let prior = session_ref.as_deref().and_then(|s| revisions.get(s)).map(revisions_from_json).transpose()?;
-        let report = verify_browser_verdict_with(&BrowserVerdictInputs {
+        let mut report = verify_browser_verdict_with(&BrowserVerdictInputs {
             verdict_token: &token,
             verdict_keys: &vkeys,
             challenge_token: challenge.as_deref(),
@@ -2436,6 +2523,10 @@ Exit codes: 0 verified (no check failed), 1 a check failed, 2 usage/IO error,
             roots: &roots,
             min_manifest_seq,
         }, &BrowserVerdictOptions { prior });
+        // Before the stores move forward: a refused algorithm makes the token invalid.
+        if let Some(c) = super::browser_algorithm_policy_check(&crypto.algorithms, &report.signature_algorithms()) {
+            report.checks.push(c);
+        }
         if let (Some(f), Some(next)) = (&revision_store, report.next_revisions(prior)) {
             let signed_ref = report.claims.as_ref().and_then(|c| c.get("sessionRef")).and_then(|v| v.as_str());
             if let Some(sr) = signed_ref {
@@ -2641,6 +2732,11 @@ OPTIONS:
     --name <file name>         With --sha256/--artifact: the release file name.
     --now <unix-seconds>       Verification time (default: now); a cosignature
                                more than 5 minutes later is refused.
+    --accept-alg <names>       Accept only these signature algorithms (comma-separated,
+                               repeatable).
+    --deny-alg <names>         Refuse these: an algorithm-policy check FAILS when the
+                               checkpoint (ed25519) or the manifest (ecdsa-p256-sha256)
+                               used one.
     --json                     Machine-readable output.
 
 Exit codes: 0 verified, 1 a check failed, 2 usage/IO error.
@@ -2651,6 +2747,7 @@ Exit codes: 0 verified, 1 a check failed, 2 usage/IO error.
         let (mut vkeys, mut witnesses, mut quorum) = (Vec::new(), Vec::new(), None::<usize>);
         let (mut state_file, mut consistency_file, mut want_sha, mut artifact, mut want_name) = (None, None, None, None, None);
         let (mut now, mut json) = (None, false);
+        let mut crypto = octet_verify::sigalg::CryptoPolicy::default();
         let mut it = argv.iter();
         while let Some(a) = it.next() {
             let mut val = || it.next().cloned().ok_or_else(|| format!("{a} needs a value"));
@@ -2668,6 +2765,7 @@ Exit codes: 0 verified, 1 a check failed, 2 usage/IO error.
                 "--consistency" => consistency_file = Some(val()?),
                 "--sha256" => want_sha = Some(val()?.to_ascii_lowercase()),
                 "--artifact" => artifact = Some(val()?),
+                "--accept-alg" | "--deny-alg" => super::apply_crypto_flag(&mut crypto, a, &val()?)?,
                 "--name" => want_name = Some(val()?),
                 "--now" => now = Some(val()?.parse::<u64>().map_err(|e| format!("bad --now: {e}"))?),
                 "--json" => json = true,
@@ -2872,6 +2970,18 @@ Exit codes: 0 verified, 1 a check failed, 2 usage/IO error.
             }
         }
 
+        // The log's notes and cosignatures are Ed25519; a manifest that gave the
+        // log key is ES256.
+        let mut used = Vec::new();
+        if checks.iter().any(|c| c.name == "checkpoint" && c.status == Verified) {
+            used.push(octet_verify::sigalg::SigAlg::Ed25519);
+        }
+        if manifest_src.is_some() && checks.iter().any(|c| c.name == "log-key" && c.status == Verified) {
+            used.push(octet_verify::sigalg::SigAlg::EcdsaP256Sha256);
+        }
+        if let Some(c) = super::browser_algorithm_policy_check(&crypto.algorithms, &used) {
+            checks.push(c);
+        }
         let ok = verified.is_some() && !checks.iter().any(|c| c.status == Failed);
         if let (true, Some(f), Some(h)) = (ok, &state_file, &new_state) {
             let text = serde_json::to_string_pretty(&json!({ "origin": h.origin, "size": h.size, "root": h.root_b64() })).expect("serialisable");
