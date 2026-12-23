@@ -507,6 +507,106 @@ pub struct VerifyOptions<'a> {
     /// authentic. Turn it on when you promise users their position isn't
     /// disclosed.
     pub require_private_claims: bool,
+    /// Require an Android proof's key-attestation chain to show a verified boot
+    /// and a locked bootloader. When `true`, `root-of-trust` FAILs unless the
+    /// chain's `teeEnforced` RootOfTrust says `Verified` and locked (a chain
+    /// without one fails closed), and a proof with no verified Android chain
+    /// FAILs too unless it is an iOS proof whose App Attest passed. Off by
+    /// default: an unverified or unlocked device is reported as WARN.
+    ///
+    /// Run by [`crate::appattest_layer::verify_attested`] and the CLI, which
+    /// clear it for their internal [`verify`] call. A bare [`verify`] cannot
+    /// read the chain, so it FAILs `root-of-trust` when this is set.
+    pub require_verified_boot: bool,
+    /// Google's Android key-attestation revocation list. When set, `revocation`
+    /// FAILs if any certificate in the proof's key-attestation chain is on it.
+    /// `None`: `revocation` is NOT-CHECKED. Run, like
+    /// [`Self::require_verified_boot`], by the attestation layer only; a bare
+    /// [`verify`] given a list FAILs `revocation` rather than ignore it.
+    pub android_revocations: Option<&'a AndroidRevocations>,
+}
+
+/// Google's Android key-attestation revocation list
+/// (`https://android.googleapis.com/attestation/status`): certificate serials
+/// as lowercase hex without leading zeros, each with its status (`REVOKED`,
+/// `SUSPENDED`). Every listed serial is refused, whatever its status. The
+/// verifier does not fetch the list: the caller does, and owns caching it and
+/// failing closed when the fetch fails.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AndroidRevocations {
+    entries: std::collections::BTreeMap<String, String>,
+}
+
+impl AndroidRevocations {
+    /// A list from `(serial hex, status)` pairs. A serial must be non-empty hex;
+    /// case and leading zeros don't matter.
+    pub fn from_entries<S: AsRef<str>, T: Into<String>>(
+        entries: impl IntoIterator<Item = (S, T)>,
+    ) -> Result<Self, String> {
+        let mut out = std::collections::BTreeMap::new();
+        for (serial, status) in entries {
+            let s = serial.as_ref();
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("revocation list: serial {s:?} is not hex"));
+            }
+            out.insert(normalize_serial_hex(s), status.into());
+        }
+        Ok(Self { entries: out })
+    }
+
+    /// Parse the JSON Google serves: `{"entries": {"<serial hex>": {"status":
+    /// "REVOKED", ...}, ...}}`. Anything else is an error, so a truncated or
+    /// wrong document is never taken for an empty list.
+    #[cfg(feature = "appattest")]
+    pub fn from_google_json(json: &str) -> Result<Self, String> {
+        let v: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("revocation list is not JSON: {e}"))?;
+        let entries = v
+            .get("entries")
+            .and_then(|e| e.as_object())
+            .ok_or("revocation list has no \"entries\" object")?;
+        let mut pairs = Vec::with_capacity(entries.len());
+        for (serial, e) in entries {
+            let status = e
+                .get("status")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| format!("revocation list: entry {serial:?} has no status"))?;
+            pairs.push((serial.as_str(), status.to_string()));
+        }
+        Self::from_entries(pairs)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The status of a serial (hex, any case, leading zeros allowed), if listed.
+    pub fn status(&self, serial_hex: &str) -> Option<&str> {
+        self.entries.get(&normalize_serial_hex(serial_hex)).map(String::as_str)
+    }
+
+    /// The serials as big-endian bytes, the form the attestation crate compares.
+    pub fn serial_bytes(&self) -> Vec<Vec<u8>> {
+        self.entries
+            .keys()
+            .map(|h| {
+                let padded = if h.len() % 2 == 1 { format!("0{h}") } else { h.clone() };
+                (0..padded.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&padded[i..i + 2], 16).expect("validated hex"))
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+fn normalize_serial_hex(s: &str) -> String {
+    let t = s.trim_start_matches('0').to_ascii_lowercase();
+    if t.is_empty() { "0".into() } else { t }
 }
 
 /// The interval in which a proof is known to have been signed, established from
@@ -763,6 +863,19 @@ pub fn verify(proof: &LocationProof, opts: &VerifyOptions) -> Report {
     if opts.require_attestation {
         let c = require_attestation_check(&r);
         r.checks.push(c);
+    }
+    // Same rule for the root-of-trust options: only the attestation layer reads
+    // the chain, and it clears these for this call. Here they cannot be met, so
+    // they FAIL rather than be ignored.
+    if opts.require_verified_boot {
+        r.add("root-of-trust", Status::Fail,
+            "verified boot is required, but bare verify() does not read the key-attestation chain: \
+             use appattest_layer::verify_attested, or the CLI built with the appattest feature");
+    }
+    if opts.android_revocations.is_some() {
+        r.add("revocation", Status::Fail,
+            "a revocation list was given, but bare verify() does not read the key-attestation chain: \
+             use appattest_layer::verify_attested, or the CLI built with the appattest feature");
     }
 
     r
@@ -2132,7 +2245,7 @@ mod tests {
                 expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None,
                 session_nonce: None,
                 require_session_binding: false,
-                require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+                require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
             })
         };
 
@@ -2163,7 +2276,7 @@ mod tests {
         let r3 = verify(&good, &VerifyOptions {
             now_ms: ts, max_age_s: 300, hardware_pubkey: Some(&wrong),
             hw_key_source: "test", expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None, session_nonce: None,
-            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
         });
         assert!(!r3.is_valid());
         assert_eq!(status_of(&r3, "stage-signatures"), Status::Fail);
@@ -2200,7 +2313,7 @@ mod tests {
         VerifyOptions {
             now_ms: ts, max_age_s: 300, hardware_pubkey: None,
             hw_key_source: "test", expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None, session_nonce: None,
-            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
         }
     }
 
@@ -2276,7 +2389,7 @@ mod tests {
         let r = verify(&proof, &VerifyOptions {
             now_ms: ts, max_age_s: 300, hardware_pubkey: None,
             hw_key_source: "test", expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None, session_nonce: None,
-            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
         });
         // nullifier + zkProof are still bound, but the unbound commitment must
         // not be papered over.
@@ -2298,7 +2411,7 @@ mod tests {
         let r = verify(&proof, &VerifyOptions {
             now_ms: now, max_age_s: 300, hardware_pubkey: None,
             hw_key_source: "test", expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None, session_nonce: None,
-            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
         });
         assert_eq!(status_of(&r, "freshness"), Status::Fail, "signed time is stale");
         // The edit of the unbound field is surfaced, not ignored.
@@ -2321,6 +2434,8 @@ mod tests {
                 require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None,
                 validation_window: window,
                 require_private_claims: false,
+                require_verified_boot: false,
+                android_revocations: None,
             });
             status_of(&r, "freshness")
         };
@@ -2357,7 +2472,7 @@ mod tests {
         let r = verify(&proof, &VerifyOptions {
             now_ms: now, max_age_s: 300, hardware_pubkey: None,
             hw_key_source: "test", expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None, session_nonce: None,
-            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
         });
         assert_eq!(status_of(&r, "freshness"), Status::Fail);
     }
@@ -2545,6 +2660,8 @@ mod tests {
             require_verdict: None,
             validation_window: None,
             require_private_claims: false,
+            require_verified_boot: false,
+            android_revocations: None,
         };
         let r = verify(&proof, &opts);
         assert!(
@@ -2640,6 +2757,8 @@ mod tests {
             require_verdict: None,
             validation_window: None,
             require_private_claims: false,
+            require_verified_boot: false,
+            android_revocations: None,
         };
         let report = verify(&proof, &opts);
         assert_eq!(
@@ -3398,6 +3517,8 @@ mod tests {
                 require_session_binding: false, require_schema_v2: false, require_attestation: false,
                 allow_unbound_app_attest: false, require_verdict: None, validation_window: None,
                 require_private_claims: require,
+                require_verified_boot: false,
+                android_revocations: None,
             })
         };
         let line = |r: &Report| r.checks.iter().find(|c| c.name == "claim-privacy").map(|c| c.status);
@@ -3794,6 +3915,8 @@ mod tests {
             require_verdict: None,
             validation_window: None,
             require_private_claims: false,
+            require_verified_boot: false,
+            android_revocations: None,
         };
         let report = verify(&proof, &opts);
         let st = |n: &str| report.checks.iter().find(|c| c.name == n).map(|c| c.status);
@@ -4067,6 +4190,8 @@ mod tests {
                 require_verdict: None,
                 validation_window: None,
                 require_private_claims: false,
+                require_verified_boot: false,
+                android_revocations: None,
             }
         }
         fn type_status(p: &LocationProof, want_ty: &str) -> Option<Status> {
@@ -4144,6 +4269,8 @@ mod tests {
             require_verdict: None,
             validation_window: None,
             require_private_claims: false,
+            require_verified_boot: false,
+            android_revocations: None,
         };
 
         // Point inside → region-contains PASS and the region is asserted.
@@ -4198,7 +4325,7 @@ mod tests {
             verify(&proof, &VerifyOptions {
                 now_ms: 1, max_age_s: 300, hardware_pubkey: None,
                 hw_key_source: "test", expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None, session_nonce: sn,
-                require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+                require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
             })
         };
         assert_eq!(status_of(&run(None), "session-binding"), Status::NotChecked);
@@ -4223,7 +4350,7 @@ mod tests {
         let r = verify(&proof, &VerifyOptions {
             now_ms: now, max_age_s: 300, hardware_pubkey: None,
             hw_key_source: "test", expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None, session_nonce: None,
-            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+            require_session_binding: false, require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
         });
         // Uses proofAssembly's timestamp (fresh), not the trailing stage's.
         assert_eq!(status_of(&r, "freshness"), Status::Pass);

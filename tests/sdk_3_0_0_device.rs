@@ -68,6 +68,8 @@ fn sdk_3_0_0_real_device_proofs_verify() {
             require_verdict: None,
             validation_window: None,
             require_private_claims: false,
+            require_verified_boot: false,
+            android_revocations: None,
         };
         let r = verify(&proof, &opts);
 
@@ -137,6 +139,8 @@ fn sdk_3_0_0_ios_app_attest_with_the_enrolment_bundle() {
                 require_verdict: None,
                 validation_window: None,
                 require_private_claims: false,
+                require_verified_boot: false,
+                android_revocations: None,
             };
             let (mut r, _) = verify_attested_cached(&proof, &opts, &expect, Some(&key));
             assert_eq!(status_of(&r, "app-attest"), Status::Pass, "{label}: app-attest");

@@ -1,6 +1,6 @@
 [package]
 name = "octet-verify"
-version = "1.14.0"
+version = "1.15.0"
 edition = "2021"
 description = "Standalone, independent verifier for Octet LocationProof artifacts. Checks authenticity and integrity (signatures, hash-chain, freshness, region claim) without any device-side secret or proof-creation logic."
 repository = "https://github.com/octetproof/octet-verify"
@@ -91,7 +91,7 @@ anyhow = "1"
 # directly publishable to crates.io with no manifest surgery. Only compiled under
 # `--features appattest`; a default / `--features net` build resolves it but
 # pulls none of its code.
-octet-attest-verify = { version = "2.5.0", git = "https://github.com/octetproof/octet-attest-verify", rev = "115f0c83de23bd086c3ad05f151170d0464ef8e4", optional = true, features = ["config", "keyattest"] }
+octet-attest-verify = { version = "2.8.0", git = "https://github.com/octetproof/octet-attest-verify", rev = "60517c353a48f5b6d53bd83049e245a9ebc4ed8f", optional = true, features = ["config", "keyattest"] }
 
 # --- backend fetch mode (feature = "net" only) ---
 # rustls TLS (no OpenSSL / system dep); we parse bodies ourselves via

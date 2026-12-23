@@ -4,6 +4,39 @@ All notable changes to `octet-verify` are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/).
 
+## [1.15.0] - 2026-12-22
+
+Android boot state and revocation checks, and `octet-attest-verify` 2.8.0, which
+moves RSA verification to `rsa` 0.10.
+
+### Added
+- **Android boot state and revocation** (feature `appattest`). Two new checks
+  read the key-attestation chain once `attestation-root` has passed:
+  - `root-of-trust`: PASS when the chain's `teeEnforced` RootOfTrust says
+    verified boot and a locked bootloader, WARN otherwise.
+    `--require-verified-boot` (`VerifyOptions::require_verified_boot`) makes it
+    a FAIL, and then also fails a proof with no verified Android chain, unless
+    it is an iOS proof whose App Attest passed.
+  - `revocation`: with Google's revocation list, given as
+    `--android-status <file|https-url>` (`VerifyOptions::android_revocations`,
+    `AndroidRevocations::from_google_json`), FAIL when any certificate in the
+    chain is listed, else PASS. NOT-CHECKED without a list. A list that can't be
+    read or parsed is an error (exit 2), never an empty list.
+  - Library: `appattest_layer::push_root_of_trust_checks`, and
+    `chain_root_of_trust_checks` for a chain on its own.
+  A bare `verify()` given either option FAILs the line rather than ignore it.
+
+### Changed
+- `VerifyOptions` has two new fields, `require_verified_boot` and
+  `android_revocations`: code that builds it field by field must add them
+  (`false`, `None` keep today's behaviour).
+- `octet-attest-verify` 2.8.0 (was 2.5.0). It verifies the Android chain's RSA
+  signatures with `rsa` 0.10, so nothing depending on this crate pulls `rsa`
+  0.9, which carries the Marvin timing advisory (GHSA-c38w-74pg-36hr). That
+  advisory concerns private-key operations; both crates only verify, so it was
+  not exploitable here. An RSA key in an Android chain must now be 1024 to 8192
+  bits (was up to 4096). Minimum Rust version is now 1.87.
+
 ## [1.14.0] - 2026-12-08
 
 Browser verdict tokens `v=5`, which carry the device's position.

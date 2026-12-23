@@ -197,8 +197,20 @@ as a pass. An `app-attest` PASS verifies the App Attest chain by signature only,
 and is followed by an `app-attest-validity` NOT-CHECKED line: the chain's
 validity dates are not checked (VERIFICATION-SPEC.md §4.1). `--skip-hardware-attestation` scopes an `appattest` build back to core
 verification (handy for a legacy or synthetic proof that carries no real chain).
-Online revocation (Google's status list) is **not** consulted even under the
-feature — see [`VERIFICATION-SPEC.md`](VERIFICATION-SPEC.md) §5.
+
+For an Android proof the layer also reports the device's boot state
+(`root-of-trust`) and, given Google's revocation list, whether any certificate
+in the chain is revoked (`revocation`). An unlocked bootloader or unverified
+boot is a WARN; to refuse such devices, and to check revocation:
+
+```bash
+curl -sf https://android.googleapis.com/attestation/status -o status.json
+octet-verify <proof.bin> --require-attestation --require-verified-boot --android-status status.json
+```
+
+`--android-status` also takes the URL directly on a `net` build. Fetch and cache
+the list yourself when you verify many proofs. Details in
+[`VERIFICATION-SPEC.md`](VERIFICATION-SPEC.md) §1.1.
 
 ### Tier-2 (gateway-mode) proofs — honestly un-attested
 

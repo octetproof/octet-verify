@@ -7,13 +7,16 @@
 //! attestation crypto here, so the auditable logic lives in exactly one place.
 
 use crate::navigate::{DeviceAttestation, LocationProof};
-use crate::verify::{verify, Check, Report, Status, ValidationWindow, VerifyOptions};
+use crate::verify::{verify, AndroidRevocations, Check, Report, Status, ValidationWindow, VerifyOptions};
 use base64::Engine;
 use octet_attest_verify::appattest::{
     attestation_chain_validity, verify_assertion_with_binding, verify_attestation,
     verify_device_signature, AppId, AssertionBinding, AttestedKey,
 };
-use octet_attest_verify::keyattest::{verify_key_attestation_multi, AttestMode, SecurityLevel};
+use octet_attest_verify::keyattest::{
+    verify_key_attestation_multi, verify_key_attestation_report, AttestMode, KeyAttestOptions, SecurityLevel,
+    VerifiedBootState,
+};
 // Re-export the app-identity types a consumer needs to build an `Expectation`,
 // so downstream code needn't depend on `octet-attest-verify` directly.
 pub use octet_attest_verify::appattest::AcceptEnvironment;
@@ -343,7 +346,12 @@ pub fn verify_attested_cached(
     // attestation checks below and re-applies the requirement afterward, so core
     // must not also evaluate it (it would FAIL before the attestation checks
     // exist). See.
-    let core_opts = VerifyOptions { require_attestation: false, ..*opts };
+    let core_opts = VerifyOptions {
+        require_attestation: false,
+        require_verified_boot: false,
+        android_revocations: None,
+        ..*opts
+    };
     let mut report = verify(proof, &core_opts);
     // The key `stage-signatures` verified against (`certificate_chain[0]` on iOS,
     // the attestation leaf on Android). Binds both the Android attestation leaf
@@ -382,6 +390,16 @@ pub fn verify_attested_cached(
     ));
     // Per-proof field-2 device-key signature (both platforms).
     push_device_signature_check(&mut report, proof, signing_key_sec1.as_deref());
+    // The chain's RootOfTrust and Google's revocation list, read once
+    // attestation-root has verified the chain and bound it to the signing key.
+    push_root_of_trust_checks(
+        &mut report,
+        proof,
+        opts.now_ms,
+        opts.validation_window,
+        opts.require_verified_boot,
+        opts.android_revocations,
+    );
     // Fail-closed when attestation is required: the attacker can otherwise
     // strip evidence so a check reports NOT-CHECKED (which is_valid() ignores).
     // Applied here, after the real attestation checks, using the core helper.
@@ -760,6 +778,166 @@ pub fn attestation_root_check_window(
     }
 }
 
+/// Push `root-of-trust` and `revocation` onto `report`: what the proof's Android
+/// key-attestation chain says about the device's boot state, and whether any
+/// certificate in it is on Google's revocation list.
+///
+/// Both are read only when `attestation-root` in `report` PASSed, so the chain
+/// is genuine, carries the SDK's key-generation challenge and attests the key
+/// that signed this proof; push that check first. The chain is read at
+/// `now_ms`, or at the end of `validation_window` when one is set (a PASSing
+/// `attestation-root` checked both ends).
+///
+/// - `root-of-trust`: PASS for `Verified` and a locked bootloader, from
+///   `teeEnforced`. Anything else, a chain without a RootOfTrust included, is
+///   WARN, or FAIL when `require_verified_boot`. With no verified Android chain
+///   it is NOT-CHECKED, or under `require_verified_boot` FAIL, except for an iOS
+///   proof whose `app-attest` PASSed (iOS attests no boot state).
+/// - `revocation`: with `revocations`, FAIL when any certificate in the chain is
+///   listed, else PASS; NOT-CHECKED with no list or no verified Android chain.
+pub fn push_root_of_trust_checks(
+    report: &mut Report,
+    proof: &LocationProof,
+    now_ms: i64,
+    validation_window: Option<ValidationWindow>,
+    require_verified_boot: bool,
+    revocations: Option<&AndroidRevocations>,
+) {
+    let chain = proof
+        .device_attestation
+        .as_ref()
+        .map(|da| da.certificate_chain.as_slice())
+        .filter(|c| !c.is_empty());
+    let ios = chain.is_some_and(|c| p256::ecdsa::VerifyingKey::from_sec1_bytes(&c[0]).is_ok());
+    let root_passed = report.checks.iter().any(|c| c.name == "attestation-root" && c.status == Status::Pass);
+
+    let (rot, rev) = match chain {
+        Some(chain) if root_passed && !ios => {
+            let now_s = match validation_window {
+                Some(w) => (w.not_after_ms.saturating_add(999)).div_euclid(1000).max(0) as u64,
+                None => (now_ms / 1000).max(0) as u64,
+            };
+            let challenge = android_keygen_challenge();
+            chain_root_of_trust_checks(chain, Some(&challenge), now_s, require_verified_boot, revocations)
+        }
+        _ => {
+            let why = if ios {
+                "iOS proof: Apple attests no boot state"
+            } else if chain.is_none() {
+                "no key-attestation chain on the proof"
+            } else {
+                "the key-attestation chain did not verify (see attestation-root)"
+            };
+            let ios_attested = ios
+                && report.checks.iter().any(|c| c.name == "app-attest" && c.status == Status::Pass);
+            let rot = if require_verified_boot && !ios_attested {
+                rot_check(Status::Fail, format!("verified boot is required: {why}"))
+            } else if ios_attested {
+                rot_check(Status::NotChecked, format!("{why}; App Attest passed"))
+            } else {
+                rot_check(Status::NotChecked, why.into())
+            };
+            let rev = match revocations {
+                None => "no revocation list supplied",
+                Some(_) => why,
+            };
+            (rot, revocation_check(Status::NotChecked, rev.into()))
+        }
+    };
+    report.checks.push(rot);
+    report.checks.push(rev);
+}
+
+/// `root-of-trust` and `revocation` for an Android key-attestation chain alone,
+/// as [`push_root_of_trust_checks`] reports them. This verifies the chain to a
+/// pinned Google root (at `now_unix_secs`) and, when `challenge` is given, its
+/// attestation challenge; it does **not** bind the chain to a proof's signing
+/// key, so on its own it says nothing about a proof. A chain that does not
+/// verify gives FAIL on both lines.
+pub fn chain_root_of_trust_checks(
+    chain: &[Vec<u8>],
+    challenge: Option<&[u8]>,
+    now_unix_secs: u64,
+    require_verified_boot: bool,
+    revocations: Option<&AndroidRevocations>,
+) -> (Check, Check) {
+    let serials = revocations.map(AndroidRevocations::serial_bytes).unwrap_or_default();
+    let r = verify_key_attestation_report(
+        chain,
+        now_unix_secs,
+        &KeyAttestOptions {
+            expected_challenge: challenge,
+            expected_apps: &[],
+            revoked_serials: &serials,
+            require_verified_boot: false,
+            allow_software: false,
+        },
+    );
+    let revoked = matches!(r.result, Err(octet_attest_verify::AttestError::AttestationRevoked));
+    let Some(d) = r.details.filter(|_| r.result.is_ok() || revoked) else {
+        let e = r.result.err().map(|e| e.to_string()).unwrap_or_default();
+        let detail = format!("key-attestation chain invalid: {e}");
+        return (rot_check(Status::Fail, detail.clone()), revocation_check(Status::Fail, detail));
+    };
+
+    let rot = match d.root_of_trust {
+        Some(rt) if rt.verified_boot_state == VerifiedBootState::Verified && rt.device_locked => {
+            rot_check(Status::Pass, "verified boot, bootloader locked (teeEnforced)".into())
+        }
+        other => {
+            let seen = match other {
+                Some(rt) => format!(
+                    "verified_boot_state={}, device_locked={}",
+                    boot_state_name(rt.verified_boot_state),
+                    rt.device_locked
+                ),
+                None => "the chain carries no teeEnforced RootOfTrust".into(),
+            };
+            if require_verified_boot {
+                rot_check(Status::Fail, format!("verified boot is required: {seen}"))
+            } else {
+                rot_check(Status::Warn, format!("{seen}: the device may be rooted or run a modified OS"))
+            }
+        }
+    };
+
+    let rev = match revocations {
+        None => revocation_check(Status::NotChecked, "no revocation list supplied".into()),
+        Some(list) if revoked => {
+            // The crate says some certificate is listed; name it when it is the
+            // attestation certificate, the one a leaked keybox would show.
+            let named = d
+                .attestation_cert_serial
+                .as_deref()
+                .and_then(|s| list.status(s).map(|st| format!(": attestation certificate {s} is {st}")))
+                .unwrap_or_else(|| ": a certificate in the chain is listed".into());
+            revocation_check(Status::Fail, format!("on Google's revocation list{named}"))
+        }
+        Some(list) => revocation_check(
+            Status::Pass,
+            format!("no certificate in the {}-certificate chain is among the list's {} entries", chain.len(), list.len()),
+        ),
+    };
+    (rot, rev)
+}
+
+fn rot_check(status: Status, detail: String) -> Check {
+    Check { name: "root-of-trust", status, detail }
+}
+
+fn revocation_check(status: Status, detail: String) -> Check {
+    Check { name: "revocation", status, detail }
+}
+
+fn boot_state_name(s: VerifiedBootState) -> &'static str {
+    match s {
+        VerifiedBootState::Verified => "verified",
+        VerifiedBootState::SelfSigned => "self_signed",
+        VerifiedBootState::Unverified => "unverified",
+        VerifiedBootState::Failed => "failed",
+    }
+}
+
 /// Validate the Android hardware key-attestation chain to a Google root
 /// (`DeviceAttestation.certificate_chain`), turning `attestation-root` from
 /// `NOT-CHECKED` into a real verdict. `now_unix_secs` drives the certificate
@@ -1021,7 +1199,7 @@ mod tests {
             expect_region: None, expect_region_type: None, expect_region_contains: None,
             expect_region_contains_height_m: None, session_nonce: None, require_session_binding: false,
             require_schema_v2: false, require_attestation: require, allow_unbound_app_attest: allow,
-            require_verdict: None, validation_window: None, require_private_claims: false,
+            require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
         };
         assert_eq!(AssertionPolicy::from_options(&opts(false, false)), AssertionPolicy::RequireBound);
         assert_eq!(AssertionPolicy::from_options(&opts(true, false)), AssertionPolicy::AllowUnbound);
@@ -1260,7 +1438,7 @@ mod tests {
             expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None,
             session_nonce: None,
             require_session_binding: false,
-            require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+            require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
         };
 
         let report = verify_attested(&proof, &opts, &expectation());
@@ -1289,7 +1467,7 @@ mod tests {
             expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None,
             session_nonce: None,
             require_session_binding: false,
-            require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+            require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
         };
 
         // Cached variant returns (Report, Option<AttestedKey>); a bare proof
@@ -1395,7 +1573,7 @@ mod tests {
                 expect_region: None, expect_region_type: None, expect_region_contains: None, expect_region_contains_height_m: None,
                 session_nonce: None,
                 require_session_binding: false,
-                require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false,
+                require_schema_v2: false, require_attestation: false, allow_unbound_app_attest: false, require_verdict: None, validation_window: None, require_private_claims: false, require_verified_boot: false, android_revocations: None,
             };
             let mut report = verify(&proof, &opts);
             report.checks.retain(|c| c.name != "device-attestation-sig");

@@ -67,6 +67,8 @@ fn proof_model_v2_real_device_proofs() {
             require_verdict: None,
             validation_window: None,
             require_private_claims: false,
+            require_verified_boot: false,
+            android_revocations: None,
         };
         let r = verify(&proof, &opts);
 

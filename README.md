@@ -97,12 +97,13 @@ signed value. What your service does with it is up to you.
 | Freshness and replay | the proof's *signed* timestamp; optional local replay store |
 | Device identity | the Ed25519 transport signature, against a key you enrolled |
 | Hardware attestation | Apple App Attest and the Android key-attestation chain, to the vendor roots (`appattest`) |
+| Android device state | verified boot and a locked bootloader, from the attestation chain; revocation against Google's list, when you supply it (`appattest`) |
 | Region assertions | `--expect-region`, `--expect-region-contains`, H3 and S2 cell sets |
 
 | Reported as `NOT-CHECKED` | Why |
 |---|---|
 | Hardware key on a default build | without `appattest`, a pass proves the proof is consistent and signed by the key it carries, not that the key is genuine hardware |
-| Online revocation | an offline verifier cannot read Google's status list |
+| Revocation without a list | Google's status list is checked only when you pass it (`--android-status`) |
 | The ZK layer | its backend is a placeholder and adds no assurance yet |
 
 > [!WARNING]

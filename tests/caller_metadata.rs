@@ -254,6 +254,8 @@ fn core_report(proof: &LocationProof, sec1: &[u8]) -> Report {
         require_verdict: None,
         validation_window: None,
         require_private_claims: false,
+        require_verified_boot: false,
+        android_revocations: None,
     })
 }
 

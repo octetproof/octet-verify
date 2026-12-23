@@ -70,6 +70,8 @@ fn opts<'a>(hw: &'a P256VerifyingKey, now_ms: i64, require_attestation: bool) ->
         require_verdict: None,
         validation_window: None,
         require_private_claims: false,
+        require_verified_boot: false,
+        android_revocations: None,
     }
 }
 

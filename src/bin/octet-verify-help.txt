@@ -173,6 +173,24 @@ OPTIONS:
                                device position. Off by default: such a claim is
                                reported as a claim-privacy WARN, and a claim built
                                on the grid passes.
+    --require-verified-boot    Require an Android proof's key-attestation chain to
+                               show verified boot and a locked bootloader
+                               (teeEnforced RootOfTrust): root-of-trust FAILs
+                               otherwise, and when the chain has no RootOfTrust or
+                               did not verify. Off by default: an unverified or
+                               unlocked device is a root-of-trust WARN. An iOS
+                               proof passes only with an App Attest PASS (Apple
+                               attests no boot state). Needs the `appattest`
+                               feature; FAILs without it.
+    --android-status <file|https-url>
+                               Google's key-attestation revocation list
+                               (https://android.googleapis.com/attestation/status):
+                               revocation FAILs when any certificate in the proof's
+                               chain is on it, whatever its status. Without it,
+                               revocation is NOT-CHECKED. A URL needs the `net`
+                               feature; a list that can't be read or parsed is an
+                               error (exit 2), never an empty list. Loaded once
+                               per run.
     --app-attest-config <file> Verify the proof's Apple App Attest evidence
                                offline against the expected app identity in this
                                TOML config ([app_attest] team_id / bundle_id /
@@ -285,6 +303,7 @@ BACKEND FETCH MODE (subcommands; requires a build with --features net):
     --session-nonce,
     --require-session-binding, --require-schema-v2, --require-attestation,
     --allow-unbound-app-attest, --require-verdict, --require-private-claims,
+    --require-verified-boot, --android-status,
     --max-age-seconds, --at, --window,
     --json, --app-attest-config, --app-attest-enrolment-bundle, --app-attest-window,
     --android-app-identity, --skip-hardware-attestation,

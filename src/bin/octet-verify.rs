@@ -65,6 +65,12 @@ struct Args {
     require_verdict: Option<verify_mod::RequiredVerdict>,
     /// `--require-private-claims`: a device-centred city, disc or box claim FAILs.
     require_private_claims: bool,
+    /// `--require-verified-boot`: an Android chain must show verified boot and a
+    /// locked bootloader (`root-of-trust` FAILs otherwise, instead of WARN).
+    require_verified_boot: bool,
+    /// `--android-status <file|https-url>`: Google's key-attestation revocation
+    /// list, loaded once while parsing the arguments.
+    android_revocations: Option<octet_verify::verify::AndroidRevocations>,
     app_attest_config: Option<String>,
     /// Out-of-band App Attest **enrolment bundle**: recovers the attested key
     /// so an assertion-only iOS proof (one carrying no attestation object — the
@@ -175,6 +181,8 @@ fn run(args: &Args) -> anyhow::Result<Report> {
         require_verdict: args.require_verdict,
         validation_window: args.validation_window,
         require_private_claims: args.require_private_claims,
+        require_verified_boot: false,
+        android_revocations: None,
     };
 
     let mut report = verify(&proof, &opts);
@@ -292,6 +300,15 @@ fn run(args: &Args) -> anyhow::Result<Report> {
             octet_verify::appattest_layer::push_device_signature_check(&mut report, &proof, pubkey_sec1.as_deref());
         }
     }
+    push_root_of_trust(
+        &mut report,
+        &proof,
+        now_ms,
+        args.validation_window,
+        args.require_verified_boot,
+        args.android_revocations.as_ref(),
+        !args.skip_hardware_attestation,
+    );
 
     // Online Play Integrity (, feature `playintegrity`): opt-in networked check
     // against the decode endpoint. A separate signal — it does NOT feed
@@ -940,6 +957,80 @@ fn print_json(report: &Report) {
 /// prost keeps the last value silently, so an appended second `timestamp_ms`
 /// (etc.) makes this verifier and another parser disagree. A `Fail` here makes
 /// the proof INVALID. See `octet_verify::wire`.
+/// Load Google's key-attestation revocation list (`--android-status`) from a
+/// file, or from an `https://` URL on a `net` build. Any failure is an error: a
+/// list that cannot be read is never taken for an empty one.
+fn load_android_status(src: &str) -> Result<octet_verify::verify::AndroidRevocations, String> {
+    #[cfg(feature = "appattest")]
+    {
+        let text = if src.starts_with("https://") || src.starts_with("http://") {
+            #[cfg(feature = "net")]
+            {
+                octet_verify::url_policy::fetch_text(src).map_err(|e| format!("--android-status: {e}"))?
+            }
+            #[cfg(not(feature = "net"))]
+            {
+                return Err("--android-status: fetching a URL needs the `net` feature; pass a file".into());
+            }
+        } else {
+            std::fs::read_to_string(src).map_err(|e| format!("--android-status {src}: {e}"))?
+        };
+        octet_verify::verify::AndroidRevocations::from_google_json(&text).map_err(|e| format!("--android-status: {e}"))
+    }
+    #[cfg(not(feature = "appattest"))]
+    {
+        let _ = src;
+        Err("--android-status needs a build with the `appattest` feature".into())
+    }
+}
+
+/// `root-of-trust` and `revocation`, after the attestation checks. The layer
+/// reads them from the key-attestation chain; when it did not run (a build
+/// without `appattest`, or `--skip-hardware-attestation`), what was asked for
+/// FAILs rather than going unchecked.
+fn push_root_of_trust(
+    report: &mut Report,
+    proof: &LocationProof,
+    now_ms: i64,
+    window: Option<ValidationWindow>,
+    require_verified_boot: bool,
+    revocations: Option<&octet_verify::verify::AndroidRevocations>,
+    layer_ran: bool,
+) {
+    #[cfg(feature = "appattest")]
+    if layer_ran {
+        octet_verify::appattest_layer::push_root_of_trust_checks(
+            report,
+            proof,
+            now_ms,
+            window,
+            require_verified_boot,
+            revocations,
+        );
+        return;
+    }
+    let _ = (proof, now_ms, window, layer_ran);
+    let why = if cfg!(feature = "appattest") {
+        "--skip-hardware-attestation skips the key-attestation chain"
+    } else {
+        "this binary was built without the `appattest` feature"
+    };
+    if require_verified_boot {
+        report.checks.push(verify_mod::Check {
+            name: "root-of-trust",
+            status: Status::Fail,
+            detail: format!("verified boot is required, but {why}"),
+        });
+    }
+    if revocations.is_some() {
+        report.checks.push(verify_mod::Check {
+            name: "revocation",
+            status: Status::Fail,
+            detail: format!("a revocation list was given, but {why}"),
+        });
+    }
+}
+
 fn wire_check(proof_bytes: &[u8]) -> verify_mod::Check {
     let dups = octet_verify::wire::duplicate_singular_fields(proof_bytes);
     if dups.is_empty() {
@@ -1063,6 +1154,11 @@ fn parse_args() -> Result<Args, String> {
             "--require-attestation" => args.require_attestation = true,
             "--allow-unbound-app-attest" => args.allow_unbound_app_attest = true,
             "--require-private-claims" => args.require_private_claims = true,
+            "--require-verified-boot" => args.require_verified_boot = true,
+            "--android-status" => {
+                let v = need_value(&mut iter, &a)?;
+                args.android_revocations = Some(load_android_status(&v)?);
+            }
             "--require-verdict" => {
                 let v = need_value(&mut iter, &a)?;
                 args.require_verdict = Some(parse_required_verdict(&v)?);
@@ -1428,6 +1524,8 @@ mod backend {
         allow_unbound_app_attest: bool,
         require_verdict: Option<octet_verify::verify::RequiredVerdict>,
         require_private_claims: bool,
+        require_verified_boot: bool,
+        android_revocations: Option<octet_verify::verify::AndroidRevocations>,
         max_age_s: Option<i64>,
         at_ms: Option<i64>,
         validation_window: Option<ValidationWindow>,
@@ -1621,6 +1719,8 @@ mod backend {
             require_verdict: args.require_verdict,
             validation_window: args.validation_window,
             require_private_claims: args.require_private_claims,
+            require_verified_boot: false,
+            android_revocations: None,
         };
         let mut report = verify(&proof, &opts);
         // Same wire-format guard as the local path: fetched bytes are untrusted.
@@ -1664,6 +1764,15 @@ mod backend {
                 octet_verify::appattest_layer::push_device_signature_check(&mut report, &proof, pubkey_sec1.as_deref());
             }
         }
+        super::push_root_of_trust(
+            &mut report,
+            &proof,
+            now_ms,
+            args.validation_window,
+            args.require_verified_boot,
+            args.android_revocations.as_ref(),
+            !args.skip_hardware_attestation,
+        );
         // Online Play Integrity (, feature `playintegrity`), mirroring the
         // local-file path — a fetched Android proof carries the same field-4 token.
         #[cfg(feature = "playintegrity")]
@@ -1911,6 +2020,8 @@ mod backend {
         let mut allow_unbound_app_attest = false;
         let mut require_verdict = None;
         let mut require_private_claims = false;
+        let mut require_verified_boot = false;
+        let mut android_revocations = None;
         let mut max_age_s = None;
         let mut at_ms = None;
         let mut validation_window = None;
@@ -1958,6 +2069,11 @@ mod backend {
                 "--require-attestation" => require_attestation = true,
                 "--allow-unbound-app-attest" => allow_unbound_app_attest = true,
                 "--require-private-claims" => require_private_claims = true,
+                "--require-verified-boot" => require_verified_boot = true,
+                "--android-status" => {
+                    android_revocations =
+                        Some(super::load_android_status(&need(&mut it, a)?).map_err(|e| anyhow!("{e}"))?);
+                }
                 "--require-verdict" => {
                     require_verdict =
                         Some(parse_required_verdict(&need(&mut it, a)?).map_err(|e| anyhow!("{e}"))?);
@@ -2070,6 +2186,8 @@ mod backend {
             allow_unbound_app_attest,
             require_verdict,
             require_private_claims,
+            require_verified_boot,
+            android_revocations,
             max_age_s,
             at_ms,
             validation_window,

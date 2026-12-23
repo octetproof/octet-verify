@@ -62,12 +62,32 @@ that the signing key is genuine secure hardware, on both platforms:
 - On either platform the resolved hardware key then verifies
   `device_attestation.signature` (the field-2 device signature), turning that
   NOT-CHECKED line into a real Pass/Fail.
+- **Android — boot state and revocation** (the `root-of-trust` and `revocation`
+  checks). Read from the chain only when `attestation-root` PASSed, so the chain
+  is genuine and attests the key that signed this proof.
+  - `root-of-trust`: PASS when the leaf's `teeEnforced` RootOfTrust says
+    `verifiedBootState = Verified` and `deviceLocked = true`. Anything else, a
+    chain without a RootOfTrust included, is a WARN naming what the chain says:
+    the device may be rooted or run a modified OS, but the proof is still
+    authentic. `--require-verified-boot` (`VerifyOptions::require_verified_boot`)
+    makes it a FAIL, and then also FAILs a proof whose chain did not verify or
+    that carries none, unless it is an iOS proof whose `app-attest` PASSed (Apple
+    attests no boot state; the line is NOT-CHECKED there).
+  - `revocation`: with Google's revocation list
+    (`https://android.googleapis.com/attestation/status`), given as
+    `--android-status <file|https-url>` (`VerifyOptions::android_revocations`),
+    FAIL when any certificate in the chain is listed, whatever its status
+    (`REVOKED` or `SUSPENDED`), else PASS. Without a list it is NOT-CHECKED. The
+    verifier does not fetch the list itself unless given a URL, and never caches
+    it; a list that cannot be read or parsed is an error, not an empty list.
+  - Both run in the attestation layer. A bare `verify()` given either option
+    FAILs the line rather than ignore it, as does a CLI run with
+    `--skip-hardware-attestation` or without the feature.
 
 All of this is delegated to the public `octet-attest-verify` crate rather than
 duplicated here. Absent the feature, these checks are NOT-CHECKED;
 `--skip-hardware-attestation` scopes an `appattest` build back to core
-verification. What is **not** done even under the feature: online revocation
-(Google's certificate status list) and the deeper verified-boot fields — see §5.
+verification. Revocation needs the caller to supply Google's list — see §5.
 
 ---
 
@@ -672,11 +692,11 @@ detail line says so. Android
 - **`device_attestation.signature`.** The field-2 device signature is verified
   under `--features appattest` on both platforms (the per-proof binding is
   cross-platform); NOT-CHECKED on a default build.
-- **Online revocation.** Even under `--features appattest`, Google's certificate
-  status list (`android.googleapis.com/attestation/status`) is not consulted — a
-  fully-offline verifier cannot — so an Android key revoked *after* issuance is
-  not detected. The deeper verified-boot / `RootOfTrust` fields are likewise not
-  yet enforced; the attested security level already establishes hardware backing.
+- **Revocation without a list.** Google's certificate status list
+  (`https://android.googleapis.com/attestation/status`) is consulted only when the
+  caller supplies it (§1.1), so without one an Android key revoked *after*
+  issuance is not detected and `revocation` is NOT-CHECKED. The list is today's:
+  checking an old proof against it reports keys revoked since.
 - **Verdict / region / level / integrity / commitment binding.** Now checked via
   the `semanticFields` stage when the proof carries one (§2.1); a proof predating
   that stage reports NOT-CHECKED.

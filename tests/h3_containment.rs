@@ -75,6 +75,8 @@ fn region_contains(cells: &[u64], point: (f64, f64)) -> (Status, String) {
             require_verdict: None,
             validation_window: None,
             require_private_claims: false,
+            require_verified_boot: false,
+            android_revocations: None,
         },
     );
     let c = r.checks.iter().find(|c| c.name == "region-contains").expect("region-contains check");

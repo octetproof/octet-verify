@@ -93,6 +93,8 @@ fn verify_bound(proof: &LocationProof, nonce: &[u8], expect_at: bool) -> Report 
         require_verdict: None,
         validation_window: None,
         require_private_claims: false,
+        require_verified_boot: false,
+        android_revocations: None,
     };
     verify(proof, &opts)
 }

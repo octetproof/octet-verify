@@ -177,6 +177,8 @@ fn contains_check(region: Region, p: (f64, f64), h: Option<f64>) -> (Status, Str
             require_verdict: None,
             validation_window: None,
             require_private_claims: false,
+            require_verified_boot: false,
+            android_revocations: None,
         },
     );
     let c = r.checks.iter().find(|c| c.name == "region-contains").expect("region-contains check");
@@ -246,6 +248,8 @@ fn non_canonical_sets_fail_containment_and_the_cell_set_check() {
                 require_verdict: None,
                 validation_window: None,
                 require_private_claims: false,
+                require_verified_boot: false,
+                android_revocations: None,
             },
         );
         r.checks.iter().find(|c| c.name == "cell-set").map(|c| c.status)
@@ -301,6 +305,8 @@ fn voxel_check(vs: Vec<S2Voxel>) -> Option<Status> {
             require_verdict: None,
             validation_window: None,
             require_private_claims: false,
+            require_verified_boot: false,
+            android_revocations: None,
         },
     );
     r.checks.iter().find(|c| c.name == "voxel-set").map(|c| c.status)

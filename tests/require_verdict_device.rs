@@ -48,6 +48,8 @@ fn run(proof: &LocationProof, require: Option<RequiredVerdict>) -> Report {
             require_verdict: require,
             validation_window: None,
             require_private_claims: false,
+            require_verified_boot: false,
+            android_revocations: None,
         },
     )
 }

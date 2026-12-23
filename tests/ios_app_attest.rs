@@ -73,6 +73,8 @@ fn opts(hw: &octet_verify::crypto::P256VerifyingKey, require_attestation: bool) 
         require_verdict: None,
         validation_window: None,
         require_private_claims: false,
+        require_verified_boot: false,
+        android_revocations: None,
     }
 }
 
