@@ -4,6 +4,22 @@ All notable changes to `octet-verify` are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/).
 
+## [1.16.1] - 2026-12-24
+
+Android chains from devices whose leaf certificate is not strict DER now verify.
+
+### Fixed
+- **A leaf's extension `critical` flag encoded as `0x01`** instead of DER's
+  `0xFF` (seen on a StrongBox leaf) no longer fails `attestation-root` with
+  "ASN.1 BOOLEAN not canonically encoded as DER", and the device key is read
+  from that leaf without `--hardware-pubkey`. Only the leaf, and only this flag,
+  is read leniently; issuers, roots and the attestation extension stay strict.
+- **Chain signatures are checked over the certificate bytes as presented**, not
+  a re-encoding, so a flag the issuer did not sign cannot pass.
+
+### Changed
+- `octet-attest-verify` 2.9.0 → 2.9.1.
+
 ## [1.16.0] - 2026-12-23
 
 An optional crypto policy: refuse signature algorithms or old semantic bindings.
