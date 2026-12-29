@@ -165,7 +165,7 @@ checks the CLI prints. See [docs.rs](https://docs.rs/octet-verify).
 |---|---|
 | [`INTEGRATION.md`](INTEGRATION.md) | how to wire it into a backend: worked examples, reading a verdict, enrolling device keys |
 | [`VERIFICATION-SPEC.md`](VERIFICATION-SPEC.md) | the byte-exact contract: every signed message, every check |
-| [`SECURITY.md`](SECURITY.md) | what a pass establishes, and how to report a vulnerability |
+| [`SECURITY.md`](SECURITY.md) | what a pass establishes, which versions are supported, and how to report a vulnerability |
 | [`CHANGELOG.md`](CHANGELOG.md) | what changed in each release |
 | [`test-vectors/`](test-vectors/) | real signed proofs and vectors, kept verifiable forever |
 

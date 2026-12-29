@@ -204,7 +204,14 @@ OPTIONS:
                                Refuse a proof whose semantic binding is older than
                                octet-semantic-binding-v<n>, or that has none
                                (binding-version FAILs). Without these three flags
-                               neither line appears.
+                               (or their environment variables) neither line
+                               appears.
+                               The environment variables OCTET_VERIFY_DENY_ALG,
+                               OCTET_VERIFY_ACCEPT_ALG and
+                               OCTET_VERIFY_MIN_BINDING_VERSION set the same
+                               policy for every run; the flags add to them (a
+                               deny from either refuses). Empty means unset; an
+                               invalid value is an error (exit 2).
     --app-attest-config <file> Verify the proof's Apple App Attest evidence
                                offline against the expected app identity in this
                                TOML config ([app_attest] team_id / bundle_id /

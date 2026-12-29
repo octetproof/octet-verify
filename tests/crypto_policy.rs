@@ -93,8 +93,17 @@ fn signed_proof() -> (LocationProof, Vec<u8>) {
 }
 
 fn run(dir: &Path, bytes: &[u8], extra: &[&str]) -> (Option<i32>, Value) {
+    run_env(dir, bytes, extra, &[])
+}
+
+/// [`run`] with these policy variables set (and no others inherited).
+fn run_env(dir: &Path, bytes: &[u8], extra: &[&str], vars: &[(&str, &str)]) -> (Option<i32>, Value) {
     fs::write(dir.join("proof.bin"), bytes).unwrap();
     let out = Command::new(BIN)
+        .env_remove("OCTET_VERIFY_DENY_ALG")
+        .env_remove("OCTET_VERIFY_ACCEPT_ALG")
+        .env_remove("OCTET_VERIFY_MIN_BINDING_VERSION")
+        .envs(vars.iter().copied())
         .arg(dir.join("proof.bin"))
         .args(["--hardware-pubkey", dir.join("hw.pubkey").to_str().unwrap(), "--max-age-seconds", "999999999999", "--json"])
         .args(extra)
@@ -192,6 +201,46 @@ fn the_algorithm_policy_on_a_device_proof() {
 
     for bad in [&["--deny-alg", "rsa"][..], &["--deny-alg", ","], &["--accept-alg", "ECDSA-P256-SHA256"]] {
         assert_eq!(run(&dir, &bytes, bad).0, Some(2), "{bad:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_policy_from_the_environment() {
+    let (proof, sec1) = signed_proof();
+    let dir = tmpdir("env");
+    fs::write(dir.join("hw.pubkey"), &sec1).unwrap();
+    let bytes = proof.encode_to_vec();
+
+    let (code, j) = run_env(&dir, &bytes, &[], &[("OCTET_VERIFY_DENY_ALG", "ecdsa-p256-sha256")]);
+    assert_eq!(code, Some(1), "{j}");
+    assert_eq!(check(&j, "algorithm-policy")["status"], "FAIL");
+    let (code, j) = run_env(&dir, &bytes, &[], &[("OCTET_VERIFY_MIN_BINDING_VERSION", "4")]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(check(&j, "binding-version")["status"], "PASS");
+
+    // A deny from either refuses; a flag cannot lift an environment deny.
+    let deny = [("OCTET_VERIFY_DENY_ALG", "ecdsa-p256-sha256")];
+    let (code, _) = run_env(&dir, &bytes, &["--accept-alg", "ecdsa-p256-sha256"], &deny);
+    assert_eq!(code, Some(1));
+    let (code, _) = run_env(&dir, &bytes, &["--deny-alg", "ecdsa-p256-sha256"], &[("OCTET_VERIFY_DENY_ALG", "ed25519")]);
+    assert_eq!(code, Some(1));
+    // The highest minimum wins.
+    let (_, j) = run_env(&dir, &bytes, &["--min-binding-version", "2"], &[("OCTET_VERIFY_MIN_BINDING_VERSION", "4")]);
+    assert!(check(&j, "binding-version")["detail"].as_str().unwrap().contains("minimum v4"), "{j}");
+
+    // Empty is unset: no policy lines.
+    let (code, j) = run_env(&dir, &bytes, &[], &[("OCTET_VERIFY_DENY_ALG", " "), ("OCTET_VERIFY_ACCEPT_ALG", "")]);
+    assert_eq!(code, Some(0), "{j}");
+    assert!(!names(&j).iter().any(|c| c == "algorithm-policy"), "{j}");
+
+    // An invalid value is a usage error, never ignored.
+    for (var, bad) in [
+        ("OCTET_VERIFY_DENY_ALG", "rsa"),
+        ("OCTET_VERIFY_ACCEPT_ALG", ","),
+        ("OCTET_VERIFY_MIN_BINDING_VERSION", "5"),
+    ] {
+        assert_eq!(run_env(&dir, &bytes, &[], &[(var, bad)]).0, Some(2), "{var}={bad:?}");
     }
     let _ = fs::remove_dir_all(&dir);
 }

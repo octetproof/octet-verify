@@ -135,3 +135,23 @@ jobs:
 
       - name: Test (--features playintegrity,appattest)
         run: cargo test --all-targets --locked --features playintegrity,appattest
+
+  # The declared minimum Rust (Cargo.toml `rust-version`), with every feature:
+  # a dependency bump that needs a newer compiler fails here, instead of
+  # silently raising the minimum for everyone who builds the crate.
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the declared minimum Rust
+        run: |
+          MSRV=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          test -n "$MSRV"
+          rustup toolchain install "$MSRV" --profile minimal
+          rustup default "$MSRV"
+      - uses: Swatinem/rust-cache@v2
+      - name: Check (default features)
+        run: cargo check --locked
+      - name: Check (all features)
+        run: cargo check --locked --all-features --all-targets

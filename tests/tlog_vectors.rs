@@ -456,6 +456,25 @@ fn the_cli_checks_a_bundle_and_moves_the_kept_head_forward() {
     assert_eq!(run(&[&manifest_key[..], &["--deny-alg", "ecdsa-p256-sha256"]].concat()), Some(1), "the manifest is ES256");
     assert_eq!(run(&[&manifest_key[..], &["--accept-alg", "ed25519,ecdsa-p256-sha256"]].concat()), Some(0));
     assert_eq!(run(&[&leaf4, "--deny-alg", "ed448"]), Some(2), "unknown name");
+    // The same policy from the environment, combined with the flags.
+    let with_env = |vars: &[(&str, &str)], args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_octet-verify"))
+            .envs(vars.iter().copied())
+            .arg("tlog")
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    assert_eq!(with_env(&[("OCTET_VERIFY_DENY_ALG", "ed25519")], &[&leaf4]), Some(1));
+    assert_eq!(with_env(&[("OCTET_VERIFY_DENY_ALG", "")], &[&leaf4]), Some(0), "empty means unset");
+    assert_eq!(with_env(&[("OCTET_VERIFY_DENY_ALG", "ed448")], &[&leaf4]), Some(2), "unknown name");
+    assert_eq!(
+        with_env(&[("OCTET_VERIFY_ACCEPT_ALG", "ecdsa-p256-sha256")], &[&leaf4, "--accept-alg", "ed25519"]),
+        Some(0),
+        "the accept lists merge"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

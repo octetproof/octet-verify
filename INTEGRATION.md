@@ -316,6 +316,14 @@ octet-verify <proof.bin> --deny-alg rsa-pkcs1v15-sha256,rsa-pkcs1v15-sha384
 octet-verify <proof.bin> --min-binding-version 4
 ```
 
+To set it once for every run (a CI job, a service), use the environment
+instead; the flags add to it:
+
+```bash
+export OCTET_VERIFY_DENY_ALG=rsa-pkcs1v15-sha256,rsa-pkcs1v15-sha384
+export OCTET_VERIFY_MIN_BINDING_VERSION=4
+```
+
 An `algorithm-policy` line FAILs when the proof was verified with a refused
 algorithm, and `binding-version` FAILs when its semantic binding is older than
 the minimum. Without these flags neither line appears. Denying the RSA names

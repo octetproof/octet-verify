@@ -4,6 +4,31 @@ All notable changes to `octet-verify` are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/).
 
+## [1.17.0] - 2026-12-29
+
+Set the crypto policy once for a deployment, and a built-in deny list for the
+day an algorithm breaks. Results without a policy are unchanged.
+
+### Added
+- **The crypto policy from the environment**: `OCTET_VERIFY_DENY_ALG`,
+  `OCTET_VERIFY_ACCEPT_ALG` and `OCTET_VERIFY_MIN_BINDING_VERSION`, read like
+  the flags on every subcommand that takes them. The flags add to them (a deny
+  from either refuses, the accept lists merge, the highest minimum wins). Empty
+  means unset; an invalid value is a usage error (exit 2).
+- **`sigalg::BUILTIN_DENY`**: algorithms every policy refuses, whatever is set.
+  Empty today, so nothing changes; a release that retires an algorithm adds it
+  there (it matches `octet-attest-verify`'s list).
+- **Supported versions** in `SECURITY.md`: the latest release is supported, the
+  minimum version and how it's raised, and what happens when an algorithm or a
+  pinned root breaks.
+
+### Changed
+- `SECURITY.md` no longer says the attestation chain is never validated: a
+  default build doesn't, a build with `appattest` does.
+- **Minimum supported Rust version: 1.90**, now declared as `rust-version`.
+  That is what the full feature set needs (`ordered-float` 5.5); no code change.
+- `octet-attest-verify` 2.9.1 → 2.10.0.
+
 ## [1.16.1] - 2026-12-24
 
 Android chains from devices whose leaf certificate is not strict DER now verify.

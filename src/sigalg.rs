@@ -92,21 +92,52 @@ impl FromStr for SigAlg {
     }
 }
 
+/// Algorithms every [`AlgPolicy`] refuses, whatever an operator sets. Empty
+/// today. When an algorithm breaks, a release adds it here (in this crate and
+/// in `octet-verify`'s copy of this module, which a test keeps equal), so the
+/// release changes one line. Operator settings add to it; they cannot lift it.
+pub const BUILTIN_DENY: &[SigAlg] = &[];
+
 /// Which signature algorithms a verifier accepts.
 ///
 /// An algorithm is allowed when it is in `accept` (or `accept` is unset) and
-/// not in `deny`. [`AlgPolicy::default`] accepts everything.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// not in `deny`. Every policy denies [`BUILTIN_DENY`], so
+/// [`AlgPolicy::default`] accepts everything else (today, everything).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlgPolicy {
     accept: Option<BTreeSet<SigAlg>>,
     deny: BTreeSet<SigAlg>,
+}
+
+impl Default for AlgPolicy {
+    fn default() -> Self {
+        AlgPolicy::with_builtin_deny(BUILTIN_DENY)
+    }
 }
 
 impl AlgPolicy {
     /// A policy from algorithm names. `accept: None` accepts every algorithm
     /// not denied. An unknown name, or an `accept` list that is empty, is an
     /// error: a policy that refuses everything is almost certainly a mistake.
+    /// [`BUILTIN_DENY`] is denied as well.
     pub fn from_names<A: AsRef<str>, D: AsRef<str>>(
+        accept: Option<&[A]>,
+        deny: &[D],
+    ) -> Result<Self, String> {
+        AlgPolicy::from_names_with(BUILTIN_DENY, accept, deny)
+    }
+
+    /// The policy that denies only `builtin`.
+    fn with_builtin_deny(builtin: &[SigAlg]) -> Self {
+        AlgPolicy {
+            accept: None,
+            deny: builtin.iter().copied().collect(),
+        }
+    }
+
+    /// [`AlgPolicy::from_names`] over a given built-in deny list.
+    fn from_names_with<A: AsRef<str>, D: AsRef<str>>(
+        builtin: &[SigAlg],
         accept: Option<&[A]>,
         deny: &[D],
     ) -> Result<Self, String> {
@@ -123,8 +154,11 @@ impl AlgPolicy {
         let deny = deny
             .iter()
             .map(|n| n.as_ref().parse())
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        Ok(AlgPolicy { accept, deny })
+            .collect::<Result<BTreeSet<SigAlg>, _>>()?;
+        let mut policy = AlgPolicy::with_builtin_deny(builtin);
+        policy.accept = accept;
+        policy.deny.extend(deny);
+        Ok(policy)
     }
 
     /// Add `alg` to the denied set.
@@ -138,7 +172,8 @@ impl AlgPolicy {
         self.accept.get_or_insert_with(BTreeSet::new).insert(alg);
     }
 
-    /// Whether this is the default policy (everything accepted).
+    /// Whether this policy refuses nothing: no accept list, and nothing denied,
+    /// built in or set. A non-empty [`BUILTIN_DENY`] makes this false.
     pub fn is_default(&self) -> bool {
         self.accept.is_none() && self.deny.is_empty()
     }
@@ -230,6 +265,43 @@ mod tests {
         let ours: Vec<&str> = SigAlg::ALL.iter().map(|a| a.name()).collect();
         let theirs: Vec<&str> = Attest::ALL.iter().map(|a| a.name()).collect();
         assert_eq!(ours, theirs);
+    }
+
+    /// Both crates refuse the same algorithms by default.
+    #[cfg(feature = "appattest")]
+    #[test]
+    fn builtin_deny_matches_the_attestation_crate() {
+        let ours: Vec<&str> = BUILTIN_DENY.iter().map(|a| a.name()).collect();
+        let theirs: Vec<&str> = octet_attest_verify::sigalg::BUILTIN_DENY
+            .iter()
+            .map(|a| a.name())
+            .collect();
+        assert_eq!(ours, theirs);
+    }
+
+    #[test]
+    fn the_builtin_deny_list_cannot_be_lifted() {
+        assert_eq!(
+            AlgPolicy::default(),
+            AlgPolicy::with_builtin_deny(BUILTIN_DENY)
+        );
+        let rsa = [SigAlg::RsaPkcs1v15Sha256];
+        let p = AlgPolicy::with_builtin_deny(&rsa);
+        assert!(!p.allows(SigAlg::RsaPkcs1v15Sha256));
+        assert!(p.allows(SigAlg::RsaPkcs1v15Sha384));
+        assert!(
+            !p.is_default(),
+            "a built-in deny is reported like any other"
+        );
+        // An operator's accept list that names it does not bring it back.
+        let accept = ["rsa-pkcs1v15-sha256", "ed25519"];
+        let p = AlgPolicy::from_names_with(&rsa, Some(&accept), &[] as &[&str]).unwrap();
+        assert!(!p.allows(SigAlg::RsaPkcs1v15Sha256));
+        assert!(p.allows(SigAlg::Ed25519));
+        // An operator's deny list adds to it.
+        let p = AlgPolicy::from_names_with(&rsa, None::<&[&str]>, &["ed25519"]).unwrap();
+        assert!(!p.allows(SigAlg::RsaPkcs1v15Sha256));
+        assert!(!p.allows(SigAlg::Ed25519));
     }
 
     #[test]

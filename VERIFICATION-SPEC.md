@@ -705,6 +705,15 @@ no extra lines and every result is as described above.
 - **Library.** `Report::signature_algorithms()`, `Report::binding_version()` and
   `verify::crypto_policy_checks(&report, &CryptoPolicy)`, called after every
   layer has run; `BrowserReport::signature_algorithms()` for browser verdicts.
+- **From the environment.** `OCTET_VERIFY_DENY_ALG`, `OCTET_VERIFY_ACCEPT_ALG`
+  and `OCTET_VERIFY_MIN_BINDING_VERSION` are read like the flags, on every
+  subcommand that takes them, so a deployment sets the policy once. The flags
+  add to them: a deny from either refuses, the accept lists merge, and the
+  highest minimum wins. Unset or empty means not set; an invalid value is a
+  usage error (exit 2).
+- **Built-in refusals.** A release can refuse an algorithm by default (when one
+  breaks); no setting lifts that, and `algorithm-policy` then appears on every
+  run. Today the built-in list is empty.
 - `browser-verdict` and `tlog` take `--accept-alg` and `--deny-alg` too: the
   verdict JWS (EdDSA = `ed25519`, ES256 = `ecdsa-p256-sha256`), the root manifest
   (`ecdsa-p256-sha256`), the session link and the log's notes and cosignatures

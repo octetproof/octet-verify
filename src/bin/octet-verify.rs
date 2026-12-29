@@ -439,6 +439,35 @@ fn apply_crypto_flag(policy: &mut octet_verify::sigalg::CryptoPolicy, flag: &str
     Ok(())
 }
 
+/// The environment variables that set the crypto policy, and the flag each
+/// one reads like.
+const CRYPTO_POLICY_ENV: [(&str, &str); 3] = [
+    ("OCTET_VERIFY_DENY_ALG", "--deny-alg"),
+    ("OCTET_VERIFY_ACCEPT_ALG", "--accept-alg"),
+    ("OCTET_VERIFY_MIN_BINDING_VERSION", "--min-binding-version"),
+];
+
+/// The crypto policy from the environment, before any flag: each variable in
+/// [`CRYPTO_POLICY_ENV`] is read like its flag. Unset or empty means not set;
+/// an invalid value (or one that is not UTF-8) is an error, never ignored.
+/// Flags then add to it: a deny from either is a deny, the accept lists are
+/// merged, and the highest minimum wins.
+fn crypto_policy_from_env() -> Result<octet_verify::sigalg::CryptoPolicy, String> {
+    let mut policy = octet_verify::sigalg::CryptoPolicy::default();
+    for (var, flag) in CRYPTO_POLICY_ENV {
+        let value = match std::env::var(var) {
+            Ok(v) => v,
+            Err(std::env::VarError::NotPresent) => continue,
+            Err(std::env::VarError::NotUnicode(_)) => return Err(format!("{var} is not valid UTF-8")),
+        };
+        if value.trim().is_empty() {
+            continue;
+        }
+        apply_crypto_flag(&mut policy, flag, &value).map_err(|e| e.replacen(flag, var, 1))?;
+    }
+    Ok(policy)
+}
+
 /// Run the `caller-metadata` check, or `None` when the proof carries no
 /// callerMetadata stage and no caller-metadata flag was given (a report for an
 /// ordinary proof is unchanged). An unreadable `--content` file is not an error
@@ -1171,7 +1200,7 @@ fn to_hex(bytes: &[u8]) -> String {
 // --- argument parsing ---
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args::default();
+    let mut args = Args { crypto_policy: crypto_policy_from_env()?, ..Args::default() };
     let mut iter = std::env::args().skip(1);
     while let Some(a) = iter.next() {
         match a.as_str() {
@@ -2096,7 +2125,7 @@ mod backend {
         let mut require_private_claims = false;
         let mut require_verified_boot = false;
         let mut android_revocations = None;
-        let mut crypto_policy = octet_verify::sigalg::CryptoPolicy::default();
+        let mut crypto_policy = super::crypto_policy_from_env().map_err(|e| anyhow!("{e}"))?;
         let mut max_age_s = None;
         let mut at_ms = None;
         let mut validation_window = None;
@@ -2383,6 +2412,8 @@ OPTIONS:
     --deny-alg <names>         Refuse these signature algorithms: an
                                algorithm-policy check FAILS when the verdict, the
                                manifest or the session link used one.
+                               OCTET_VERIFY_ACCEPT_ALG / OCTET_VERIFY_DENY_ALG
+                               set the same for every run; the flags add to them.
     --now <unix-seconds>       Verification time for the expiry reports (default: now).
     --json                     Machine-readable output.
 
@@ -2435,7 +2466,7 @@ Exit codes: 0 verified (no check failed), 1 a check failed, 2 usage/IO error,
         let (mut edge, mut now, mut json) = (None, None, false);
         let (mut roots_file, mut manifest_src, mut seq_store, mut min_seq) = (None, None, None, None::<u64>);
         let (mut accept_provisional, mut revision_store) = (false, None);
-        let mut crypto = octet_verify::sigalg::CryptoPolicy::default();
+        let mut crypto = super::crypto_policy_from_env()?;
         let mut it = argv.iter();
         while let Some(a) = it.next() {
             let mut val = || it.next().cloned().ok_or_else(|| format!("{a} needs a value"));
@@ -2736,7 +2767,8 @@ OPTIONS:
                                repeatable).
     --deny-alg <names>         Refuse these: an algorithm-policy check FAILS when the
                                checkpoint (ed25519) or the manifest (ecdsa-p256-sha256)
-                               used one.
+                               used one. OCTET_VERIFY_ACCEPT_ALG /
+                               OCTET_VERIFY_DENY_ALG set the same for every run.
     --json                     Machine-readable output.
 
 Exit codes: 0 verified, 1 a check failed, 2 usage/IO error.
@@ -2747,7 +2779,7 @@ Exit codes: 0 verified, 1 a check failed, 2 usage/IO error.
         let (mut vkeys, mut witnesses, mut quorum) = (Vec::new(), Vec::new(), None::<usize>);
         let (mut state_file, mut consistency_file, mut want_sha, mut artifact, mut want_name) = (None, None, None, None, None);
         let (mut now, mut json) = (None, false);
-        let mut crypto = octet_verify::sigalg::CryptoPolicy::default();
+        let mut crypto = super::crypto_policy_from_env()?;
         let mut it = argv.iter();
         while let Some(a) = it.next() {
             let mut val = || it.next().cloned().ok_or_else(|| format!("{a} needs a value"));
